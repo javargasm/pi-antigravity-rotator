@@ -27,6 +27,14 @@ import { logger } from "../src/logger.js";
 import { OPENCODE_ZEN_RESPONSES_URL } from "../src/providers/opencode-zen/catalog.js";
 import { setAntigravityModelsForTest } from "./fixtures/antigravity-catalog.js";
 import { BARE_RESOURCE_EXHAUSTED_COOLDOWN_MS } from "../src/rate-limit-parser.js";
+import { antigravityAgyAdapter } from "../src/providers/antigravity-agy/index.js";
+import {
+	AGY_UNARY_PREHEADER_GRACE_MS,
+	forwardUnaryWithPreheaderGrace,
+} from "../src/providers/antigravity-agy/forward.js";
+import { AgyRpcError } from "../src/providers/antigravity-agy/ls-client.js";
+import { AGY_QUOTA_POOL_GEMINI } from "../src/providers/antigravity-agy/catalog.js";
+import { ANTIGRAVITY_AGY_PROVIDER_ID } from "../src/providers/antigravity-agy/identity.js";
 
 type Capture = {
 	url: string;
@@ -1623,5 +1631,416 @@ describe("isAntigravityAccountSanction", () => {
 		assert.equal(isAntigravityAccountSanction("google-antigravity", "See section 6 for violation of Terms of Service appeals"), false);
 		assert.equal(isAntigravityAccountSanction("google-antigravity", JSON.stringify([{ error: { message: tos, status: "PERMISSION_DENIED" } }])), true);
 		assert.equal(isAntigravityAccountSanction("google-antigravity", JSON.stringify({ error: { message: "Permission denied", details: [{ text: tos }] } })), false);
+	});
+});
+
+describe("compat post-header stream retry (Fix #1)", () => {
+	function createAgyAccount(email: string): AccountRuntime {
+		const account = createAccount();
+		account.config = {
+			email,
+			label: email.split("@")[0],
+			provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+			refreshToken: `rt-${email}`,
+			credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, refreshToken: `rt-${email}` }],
+		};
+		account.quota = [
+			{
+				modelKey: AGY_QUOTA_POOL_GEMINI,
+				displayName: "Gemini Models",
+				providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+				percentRemaining: 50,
+				resetTime: null,
+				timerType: "5h",
+			},
+		];
+		return account;
+	}
+
+	function createAgyStreamRotator(
+		accounts: AccountRuntime[],
+		options?: {
+			sseKeepaliveIntervalMs?: number;
+			maxRetries?: number;
+			retryAfterMs?: number;
+			onAttempt2GetAccount?: () => Promise<void>;
+		},
+	) {
+		const exhaustedEmails = new Set<string>();
+		const exhaustedCalls: Array<{
+			email: string;
+			model: string;
+			cooldownMs: number;
+			reason: string;
+		}> = [];
+		const rotateToNextCalls: string[] = [];
+		let activeIndex = 0;
+
+		const rotator = {
+			getConfig: () => ({
+				routingPolicy: "sticky-quota",
+				maxRetries: options?.maxRetries ?? 1,
+				sseKeepaliveIntervalMs: options?.sseKeepaliveIntervalMs ?? 0,
+				providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+				accounts: accounts.map((a) => a.config),
+			}),
+			getAccountCount: () => accounts.length,
+			getOllamaModels: () => [],
+			getCodexModels: () => [],
+			getAgyModels: () => ["gemini-4-hydrogen-xhigh"],
+			hasActiveProvider: (providerId: string) => providerId === ANTIGRAVITY_AGY_PROVIDER_ID,
+			resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+			resolveQuotaModelKeyForDisplay: (model: string) => model,
+			resolveObservedModelKey: (model: string) => model,
+			getActiveAccount: async () => {
+				if (exhaustedEmails.has(accounts[activeIndex].config.email)) {
+					const nextIdx = accounts.findIndex((a) => !exhaustedEmails.has(a.config.email));
+					if (nextIdx === -1) return null;
+					activeIndex = nextIdx;
+				}
+				if (activeIndex === 1 && options?.onAttempt2GetAccount) {
+					await options.onAttempt2GetAccount();
+				}
+				return accounts[activeIndex];
+			},
+			rotateToNext: async (_model: string, failedAccount: AccountRuntime) => {
+				rotateToNextCalls.push(failedAccount.config.email);
+				const nextIdx = accounts.findIndex(
+					(a) =>
+						a.config.email !== failedAccount.config.email &&
+						!exhaustedEmails.has(a.config.email),
+				);
+				if (nextIdx === -1) return null;
+				activeIndex = nextIdx;
+				return accounts[nextIdx];
+			},
+			finishRequest: () => {},
+			getRetryAfterMs: () => options?.retryAfterMs ?? 0,
+			hasPendingSwitchCooldown: () => false,
+			getSafetyJitterMs: () => 0,
+			getGlobalDelayMs: () => 0,
+			recordUpstreamAttempt: () => {},
+			markExhausted: (
+				acc: AccountRuntime,
+				model: string,
+				cooldownMs: number,
+				reason: string,
+			) => {
+				exhaustedEmails.add(acc.config.email);
+				exhaustedCalls.push({ email: acc.config.email, model, cooldownMs, reason });
+			},
+			recordProvider429: () => {},
+			getFlagContext: () => ({
+				timerType: "fresh",
+				accountQuotaPercent: 50,
+				wasProAccount: false,
+				accountRequestsLastHour: 0,
+				poolSize: accounts.length,
+				poolHealthyCount: accounts.length,
+				uptimeSeconds: 0,
+			}),
+			markFlagged: () => {},
+			markError: () => {},
+			recordRequest: () => false,
+			getConversationLink: () => null,
+			linkConversation: () => {},
+			clearConversationLink: () => {},
+			recordProxyEvent: () => {},
+			recordLatency: () => {},
+			recordRequestLog: () => {},
+			recordTokenUsage: () => {},
+			saveState: () => {},
+			getStatus: () => ({ accounts: [] }),
+		} as unknown as AccountRotator;
+
+		return { rotator, exhaustedCalls, rotateToNextCalls };
+	}
+
+	afterEach(() => {
+		stopVersionChecker();
+		stopNotificationPoller();
+	});
+
+	it("rotates onto replacement account on the same HTTP 200 SSE stream after post-header deferred AGY 429 before model output", async () => {
+		assert.equal(AGY_UNARY_PREHEADER_GRACE_MS, 1_500);
+		const acc1 = createAgyAccount("acc1@agy.test");
+		const acc2 = createAgyAccount("acc2@agy.test");
+
+		let rejectAcc1Rpc!: (err: unknown) => void;
+		const acc1RpcPromise = new Promise<never>((_resolve, reject) => {
+			rejectAcc1Rpc = reject;
+		});
+		let releaseAcc2!: () => void;
+		const acc2Gate = new Promise<void>((resolve) => {
+			releaseAcc2 = resolve;
+		});
+
+		const { rotator, exhaustedCalls } = createAgyStreamRotator([acc1, acc2], {
+			sseKeepaliveIntervalMs: 15,
+			maxRetries: 1,
+			onAttempt2GetAccount: () => acc2Gate,
+		});
+
+		const origForward = antigravityAgyAdapter.forwardRequest;
+		const origEnsureToken = antigravityAgyAdapter.ensureValidToken;
+		const attemptedAccounts: string[] = [];
+
+		antigravityAgyAdapter.ensureValidToken = async () => {};
+		antigravityAgyAdapter.forwardRequest = async (account) => {
+			attemptedAccounts.push(account.config.email);
+			if (account.config.email === "acc1@agy.test") {
+				const { result } = await forwardUnaryWithPreheaderGrace({
+					rpcPromise: acc1RpcPromise,
+					endpoint: "https://127.0.0.1:43210",
+					model: "gemini-4-hydrogen-xhigh",
+					graceMs: 10,
+				});
+				return result;
+			}
+			return {
+				endpoint: "https://127.0.0.1:43211",
+				response: new Response(
+					'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"Recovered from account 2"}]},"finishReason":"STOP"}]}}\n\n',
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+			};
+		};
+
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		const port = (proxy.address() as AddressInfo).port;
+
+		try {
+			const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gemini-4-hydrogen-xhigh",
+					stream: true,
+					messages: [{ role: "user", content: "ping" }],
+				}),
+			});
+			assert.equal(res.status, 200);
+			assert.ok(res.body);
+
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder();
+			let fullBody = "";
+			let rejectedAcc1 = false;
+			let pingsBeforeReject = 0;
+			let pingSeenAfterReject = false;
+
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				fullBody += decoder.decode(value, { stream: true });
+				if (!rejectedAcc1 && fullBody.includes('"role":"assistant"')) {
+					rejectedAcc1 = true;
+					pingsBeforeReject = fullBody.split(": ping\n\n").length - 1;
+					rejectAcc1Rpc(
+						new AgyRpcError(
+							"resource_exhausted",
+							"transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 3h19m15s.",
+						),
+					);
+				}
+				const totalPings = fullBody.split(": ping\n\n").length - 1;
+				if (rejectedAcc1 && !pingSeenAfterReject && totalPings > pingsBeforeReject) {
+					pingSeenAfterReject = true;
+					releaseAcc2();
+				}
+			}
+			fullBody += decoder.decode();
+
+			assert.equal(rejectedAcc1, true);
+			assert.equal(pingSeenAfterReject, true);
+			assert.deepEqual(attemptedAccounts, ["acc1@agy.test", "acc2@agy.test"]);
+			assert.equal(fullBody.split('"role":"assistant"').length - 1, 1);
+			assert.doesNotMatch(fullBody, /"server_error"/);
+			assert.match(fullBody, /Recovered from account 2/);
+			assert.equal(fullBody.split("data: [DONE]\n\n").length - 1, 1);
+			assert.ok(fullBody.endsWith("data: [DONE]\n\n"));
+			assert.equal(exhaustedCalls.length, 1);
+			assert.equal(exhaustedCalls[0]?.email, "acc1@agy.test");
+		} finally {
+			releaseAcc2();
+			antigravityAgyAdapter.forwardRequest = origForward;
+			antigravityAgyAdapter.ensureValidToken = origEnsureToken;
+			proxy.closeAllConnections?.();
+			await closeServer(proxy);
+		}
+	});
+
+	it("emits writeCompatStreamError and [DONE] when a post-header deferred error leaves no replacement account", async () => {
+		const acc1 = createAgyAccount("acc1@agy.test");
+
+		let rejectAcc1Rpc!: (err: unknown) => void;
+		const acc1RpcPromise = new Promise<never>((_resolve, reject) => {
+			rejectAcc1Rpc = reject;
+		});
+
+		const { rotator, exhaustedCalls } = createAgyStreamRotator([acc1], {
+			sseKeepaliveIntervalMs: 15,
+			maxRetries: 1,
+			retryAfterMs: 60_000,
+		});
+
+		const origForward = antigravityAgyAdapter.forwardRequest;
+		const origEnsureToken = antigravityAgyAdapter.ensureValidToken;
+		const attemptedAccounts: string[] = [];
+
+		antigravityAgyAdapter.ensureValidToken = async () => {};
+		antigravityAgyAdapter.forwardRequest = async (account) => {
+			attemptedAccounts.push(account.config.email);
+			const { result } = await forwardUnaryWithPreheaderGrace({
+				rpcPromise: acc1RpcPromise,
+				endpoint: "https://127.0.0.1:43210",
+				model: "gemini-4-hydrogen-xhigh",
+				graceMs: 10,
+			});
+			return result;
+		};
+
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		const port = (proxy.address() as AddressInfo).port;
+
+		try {
+			const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gemini-4-hydrogen-xhigh",
+					stream: true,
+					messages: [{ role: "user", content: "ping" }],
+				}),
+			});
+			assert.equal(res.status, 200);
+			assert.ok(res.body);
+
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder();
+			let fullBody = "";
+			let rejected = false;
+
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				fullBody += decoder.decode(value, { stream: true });
+				if (!rejected && fullBody.includes('"role":"assistant"')) {
+					rejected = true;
+					rejectAcc1Rpc(
+						new AgyRpcError(
+							"resource_exhausted",
+							"transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 1h0m0s.",
+						),
+					);
+				}
+			}
+			fullBody += decoder.decode();
+
+			assert.equal(rejected, true);
+			assert.deepEqual(attemptedAccounts, ["acc1@agy.test"]);
+			assert.equal(fullBody.split('"role":"assistant"').length - 1, 1);
+			assert.match(fullBody, /"type":"server_error"/);
+			assert.ok(fullBody.endsWith("data: [DONE]\n\n"));
+			assert.equal(exhaustedCalls.length, 1);
+			assert.equal(exhaustedCalls[0]?.email, "acc1@agy.test");
+		} finally {
+			antigravityAgyAdapter.forwardRequest = origForward;
+			antigravityAgyAdapter.ensureValidToken = origEnsureToken;
+			proxy.closeAllConnections?.();
+			await closeServer(proxy);
+		}
+	});
+
+	it("does not retry and immediately terminates stream with error when failure occurs after real model output", async () => {
+		const acc1 = createAgyAccount("acc1@agy.test");
+		const acc2 = createAgyAccount("acc2@agy.test");
+
+		let releaseMidStreamError!: () => void;
+		const midStreamErrorGate = new Promise<void>((resolve) => {
+			releaseMidStreamError = resolve;
+		});
+
+		const { rotator, rotateToNextCalls } = createAgyStreamRotator([acc1, acc2], {
+			sseKeepaliveIntervalMs: 15,
+			maxRetries: 1,
+		});
+
+		const origForward = antigravityAgyAdapter.forwardRequest;
+		const origEnsureToken = antigravityAgyAdapter.ensureValidToken;
+		const attemptedAccounts: string[] = [];
+
+		antigravityAgyAdapter.ensureValidToken = async () => {};
+		antigravityAgyAdapter.forwardRequest = async (account) => {
+			attemptedAccounts.push(account.config.email);
+			const encoder = new TextEncoder();
+			const stream = new ReadableStream<Uint8Array>({
+				async start(controller) {
+					controller.enqueue(
+						encoder.encode(
+							'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial answer"}]}}]}}\n\n',
+						),
+					);
+					await midStreamErrorGate;
+					controller.error(new AgyRpcError("unavailable", "mid-stream reset"));
+				},
+			});
+			return {
+				endpoint: "https://127.0.0.1:43210",
+				response: new Response(stream, {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+			};
+		};
+
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		const port = (proxy.address() as AddressInfo).port;
+
+		try {
+			const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					model: "gemini-4-hydrogen-xhigh",
+					stream: true,
+					messages: [{ role: "user", content: "ping" }],
+				}),
+			});
+			assert.equal(res.status, 200);
+			assert.ok(res.body);
+
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder();
+			let fullBody = "";
+			let errorReleased = false;
+
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				fullBody += decoder.decode(value, { stream: true });
+				if (!errorReleased && fullBody.includes("partial answer")) {
+					errorReleased = true;
+					releaseMidStreamError();
+				}
+			}
+			fullBody += decoder.decode();
+
+			assert.equal(errorReleased, true);
+			assert.deepEqual(attemptedAccounts, ["acc1@agy.test"]);
+			assert.deepEqual(rotateToNextCalls, []);
+			assert.match(fullBody, /partial answer/);
+			assert.match(fullBody, /"type":"server_error"/);
+			assert.ok(fullBody.endsWith("data: [DONE]\n\n"));
+		} finally {
+			releaseMidStreamError();
+			antigravityAgyAdapter.forwardRequest = origForward;
+			antigravityAgyAdapter.ensureValidToken = origEnsureToken;
+			proxy.closeAllConnections?.();
+			await closeServer(proxy);
+		}
 	});
 });

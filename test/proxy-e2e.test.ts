@@ -1970,6 +1970,69 @@ describe("proxy e2e: 5xx & single-account Antigravity parity", () => {
 			}
 		}
 	});
+
+	it("rotates in handleProxyRequest on 503 'No capacity available for model' without calling markError", async () => {
+		const attemptsByToken: string[] = [];
+		const upstream = await listen((req, res) => {
+			const auth = String(req.headers.authorization ?? "");
+			attemptsByToken.push(auth);
+			req.resume();
+			req.once("end", () => {
+				if (auth.includes("token-cap1@example.com")) {
+					res.writeHead(503, { "Content-Type": "application/json" });
+					res.end(
+						JSON.stringify({
+							error: {
+								code: 503,
+								status: "UNAVAILABLE",
+								message:
+									"transport error (Unavailable, HTTP 503): No capacity available for model gemini-3.1-pro on the server",
+							},
+						}),
+					);
+					return;
+				}
+				res.writeHead(200, { "Content-Type": "text/event-stream" });
+				res.end('data: {"response":{"candidates":[{"content":{"parts":[{"text":"capacity-recovered"}]}}]}}\n\n');
+			});
+		});
+		endpointOverrides.splice(0, endpointOverrides.length, upstream.url);
+
+		const tracking = { markError: 0, finishRequest: 0, rotations: 0 };
+		const rotator = makeRotator(makeAccount("cap1@example.com"), tracking, {
+			accounts: [makeAccount("cap2@example.com")],
+			accountCount: 2,
+		});
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		const address = proxy.address();
+		if (!address || typeof address === "string") throw new Error("proxy did not bind");
+
+		try {
+			const response = await fetch(
+				`http://127.0.0.1:${address.port}/v1internal:streamGenerateContent?alt=sse`,
+				{
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(makeBody()),
+				},
+			);
+			assert.equal(response.status, 200);
+			assert.match(await response.text(), /capacity-recovered/);
+			assert.deepEqual(attemptsByToken, [
+				"Bearer token-cap1@example.com",
+				"Bearer token-cap2@example.com",
+			]);
+			assert.equal(tracking.markError, 0);
+			assert.equal(tracking.rotations, 1);
+			assert.equal(tracking.finishRequest, 2);
+		} finally {
+			await new Promise<void>((resolve, reject) =>
+				proxy.close((err) => (err ? reject(err) : resolve())),
+			);
+			await upstream.close();
+		}
+	});
 });
 
 describe("proxy e2e: native Gemini thinkingLevel passthrough", () => {

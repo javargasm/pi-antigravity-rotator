@@ -602,7 +602,10 @@ export async function classifyUpstreamResponse(
     // MODEL_CAPACITY_EXHAUSTED is a transient model-wide capacity spike, not a
     // permanent account error. Rotating accounts lets the next attempt land on
     // capacity that has recovered instead of failing the client immediately.
-    if (providerId === DEFAULT_PROVIDER && isModelCapacityExhaustedError(errorText)) {
+    if (
+      (providerId === DEFAULT_PROVIDER || providerId === ANTIGRAVITY_AGY_PROVIDER_ID) &&
+      isModelCapacityExhaustedError(errorText)
+    ) {
       return {
         kind: "rotate-on-5xx",
         httpStatus: 503,
@@ -669,7 +672,7 @@ function capCooldown(ms: number): number {
 }
 
 type UpstreamActionDecision =
-  | { kind: "retry" }
+  | { kind: "retry"; backoffMs?: number }
   | {
       kind: "fail";
       status: number;
@@ -846,6 +849,14 @@ function isAgyModelNotFoundError(providerId: string, errorText: string): boolean
   return (
     providerId === ANTIGRAVITY_AGY_PROVIDER_ID &&
     /(?:unknown model key\b.*model not found|\bmodel not found\b)/i.test(errorText)
+  );
+}
+
+function isAgyDeadlineExceededError(providerId: string, errorText: string): boolean {
+  if (providerId !== ANTIGRAVITY_AGY_PROVIDER_ID) return false;
+  return (
+    /\bDEADLINE_EXCEEDED\b/i.test(errorText) ||
+    /LanguageServer RPC .* timed out after \d+ms/i.test(errorText)
   );
 }
 
@@ -1084,6 +1095,19 @@ async function handleUpstreamAccountAction(
   }
 
   if (action.kind === "server-error-503") {
+    if (
+      isAgyDeadlineExceededError(provider.id, action.errorText) &&
+      options.canRetry &&
+      options.context.retries === 0
+    ) {
+      writeLog(
+        `[${label}] AGY language_server RPC timed out (worker recycled); retrying immediately on fresh worker`,
+        "warn",
+      );
+      recordFailureAttempt?.(503);
+      logRequestEnd(503, `endpoint=${action.endpoint}`);
+      return { kind: "retry" };
+    }
     writeLog(
       `[${label}] Server error 503: ${action.errorText.slice(0, 200)}`,
       "warn",
@@ -1156,6 +1180,17 @@ async function handleUpstreamAccountAction(
       options,
       `no replacement account remained after ${label} failed with ${action.httpStatus}`,
     );
+  }
+  if (
+    replacement.ready &&
+    replacement.waitingForSwitchCooldown &&
+    modelCapacityExhausted &&
+    provider.id === ANTIGRAVITY_AGY_PROVIDER_ID
+  ) {
+    return {
+      kind: "retry",
+      backoffMs: Math.min(3_000, 1_000 * (options.context.retries + 1)),
+    };
   }
   return { kind: "retry" };
 }
@@ -2105,7 +2140,13 @@ export async function withRotation<T>(
           conversationFingerprint: fingerprint,
           conversationGuardStrict: guardMode === "strict",
         });
-        if (decision.kind === "retry") continue;
+        if (decision.kind === "retry") {
+          if (decision.backoffMs && decision.backoffMs > 0) {
+            const ok = await sleepWithAbort(decision.backoffMs, signal);
+            if (!ok) return buildAbortOutcome();
+          }
+          continue;
+        }
         if (
           attempt < maxRetries &&
           (decision.actionKind !== "rate-limited" ||
@@ -2243,7 +2284,13 @@ export async function withRotation<T>(
           conversationGuardStrict: guardMode === "strict",
         });
         if (decision) {
-          if (decision.kind === "retry") continue;
+          if (decision.kind === "retry") {
+            if (decision.backoffMs && decision.backoffMs > 0) {
+              const ok = await sleepWithAbort(decision.backoffMs, signal);
+              if (!ok) return buildAbortOutcome();
+            }
+            continue;
+          }
           return failureDecisionToOutcome(decision);
         }
       }
@@ -2359,6 +2406,17 @@ function log(
   rotator?.recordProxyEvent(msg, level);
 }
 
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) return !signal?.aborted;
+  if (signal?.aborted) return false;
+  try {
+    await sleep(ms, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function sleepTransportRetry(
   requestId: string,
   label: string,
@@ -2375,12 +2433,7 @@ async function sleepTransportRetry(
     rotator,
     "warn",
   );
-  try {
-    await sleep(backoffMs, signal);
-    return true;
-  } catch {
-    return false;
-  }
+  return sleepWithAbort(backoffMs, signal);
 }
 
 function isGeminiGenerateContentPath(pathname: string): boolean {
@@ -2842,7 +2895,13 @@ async function handleProxyRequest(
           writeLog: proxyLog,
           recordFailureAttempt: recordOutcome,
         });
-        if (decision.kind === "retry") continue;
+        if (decision.kind === "retry") {
+          if (decision.backoffMs && decision.backoffMs > 0) {
+            const ok = await sleepWithAbort(decision.backoffMs, clientController.signal);
+            if (!ok) return;
+          }
+          continue;
+        }
         if (
           attempt < maxRetries &&
           (decision.actionKind !== "rate-limited" ||
@@ -3033,7 +3092,13 @@ async function handleProxyRequest(
         });
         if (decision) {
           if (!res.headersSent && !res.destroyed) {
-            if (decision.kind === "retry") continue;
+            if (decision.kind === "retry") {
+              if (decision.backoffMs && decision.backoffMs > 0) {
+                const ok = await sleepWithAbort(decision.backoffMs, clientController.signal);
+                if (!ok) return;
+              }
+              continue;
+            }
             sendFailureDecision(decision);
             return;
           }

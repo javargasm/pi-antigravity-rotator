@@ -790,6 +790,11 @@ export interface PersistedState {
   conversationLinksVersion?: number;
   /** Models-page account switches keyed by getAccountIdentity; authoritative when present. */
   disabledProvidersByAccount?: Record<string, string[]>;
+  /** Provider-scoped invalidation reasons keyed by getAccountIdentity, validated against credential fingerprint on load. */
+  invalidProvidersByAccount?: Record<
+    string,
+    Record<string, { reason: string; credentialGenerationFingerprint?: string }>
+  >;
   accounts: Record<
     string,
     {

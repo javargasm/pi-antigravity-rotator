@@ -3411,4 +3411,269 @@ describe("v2 routing and status", () => {
       rotator.clearRequestWaiterWake?.();
     }
   });
+
+  it("does not advance accountSwitchCooldownMs or clobber a new active account when finishRequest runs on a departing or replaced account", async () => {
+    const { agyModelCatalog } = await import("../src/providers/antigravity-agy/catalog.js");
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.accountSwitchCooldownMs = 60_000;
+    config.accounts = [
+      {
+        email: "departing-1@agy.test",
+        refreshToken: "r0",
+        projectId: "p0",
+        tier: "pro",
+        provider: "antigravity-agy",
+        credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-dep-0", refreshToken: "r0" }],
+      },
+      {
+        email: "replacement-2@agy.test",
+        refreshToken: "r1",
+        projectId: "p1",
+        tier: "pro",
+        provider: "antigravity-agy",
+        credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-dep-1", refreshToken: "r1" }],
+      },
+      {
+        email: "fallback-3@agy.test",
+        refreshToken: "r2",
+        projectId: "p2",
+        tier: "pro",
+        provider: "antigravity-agy",
+        credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-dep-2", refreshToken: "r2" }],
+      },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.modelState.clear();
+    rotator.lastProviderActivity.clear();
+    rotator.defaultIndex = 0;
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+    const model = "agy:gemini";
+    for (const acc of rotator.accounts) {
+      acc.cooldownsByModel = {};
+      acc.quota = [
+        { modelKey: model, displayName: "AGY Gemini", providerId: "antigravity-agy", percentRemaining: 50, resetTime: null, timerType: "7d" },
+      ];
+    }
+
+    try {
+      // Part 1: Two concurrent in-flight requests start on account 0.
+      const req1 = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+      const req2 = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+      assert.equal(req1?.config.email, "departing-1@agy.test");
+      assert.equal(req2?.config.email, "departing-1@agy.test");
+
+      // Account 0 becomes exhausted and records switch cooldown anchor.
+      rotator.markExhausted(rotator.accounts[0], model, 3 * 3600_000, "Individual quota reached", {
+        providerId: "antigravity-agy",
+        zeroQuotaDisplay: true,
+      });
+      const anchoredAt = Date.now() - 39_000;
+      const departingId = getAccountIdentity(rotator.accounts[0]);
+      rotator.lastProviderActivity.set(model, {
+        accountId: departingId,
+        email: "departing-1@agy.test",
+        at: anchoredAt,
+      });
+
+      // In-flight req1 finishes while account 0 is departing: must NOT advance switch cooldown forward.
+      rotator.finishRequest(req1, model, "antigravity-agy");
+      const afterFirstFinish = rotator.lastProviderActivity.get(model);
+      assert.equal(afterFirstFinish?.accountId, departingId);
+      assert.equal(afterFirstFinish?.at, anchoredAt);
+
+      // Simulate cooldown expiry and rotation onto account 1 while req2 is still in flight.
+      rotator.lastProviderActivity.set(model, {
+        accountId: departingId,
+        email: "departing-1@agy.test",
+        at: Date.now() - 61_000,
+      });
+      const req3 = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+      assert.equal(req3?.config.email, "replacement-2@agy.test");
+      const replacementId = getAccountIdentity(rotator.accounts[1]);
+      const newOwnerActivity = { ...rotator.lastProviderActivity.get(model) };
+      assert.equal(newOwnerActivity.accountId, replacementId);
+
+      // Late req2 on already-replaced account 0 finishes: must NOT clobber account 1's lastProviderActivity.
+      rotator.finishRequest(req2, model, "antigravity-agy");
+      const afterLateFinish = rotator.lastProviderActivity.get(model);
+      assert.equal(afterLateFinish?.accountId, replacementId);
+      assert.equal(afterLateFinish?.at, newOwnerActivity.at);
+      rotator.finishRequest(req3, model, "antigravity-agy");
+
+      // Part 2: Model-scoped fallback switch scope (::model:) must also protect the new owner.
+      const hydroEntry = { id: "gemini-4-hydrogen-xhigh", modelEnum: "gemini-4-hydrogen-xhigh", displayName: "Hydrogen", contextWindow: 1_000_000, quotaPool: "agy:gemini" };
+      const neonEntry = { id: "gemini-4-neon-xhigh", modelEnum: "gemini-4-neon-xhigh", displayName: "Neon", contextWindow: 1_000_000, quotaPool: "agy:gemini" };
+      agyModelCatalog.updateModels([hydroEntry, neonEntry]);
+      agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[0]), [hydroEntry]);
+      agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[1]), [hydroEntry]);
+      agyModelCatalog.setAccountModels(getAccountIdentity(rotator.accounts[2]), [hydroEntry, neonEntry]);
+      rotator.accounts[1].quota[0].percentRemaining = 40;
+
+      // Keep primary pinned on account 1 (no neon) while account 2 (has neon) takes fallback.
+      const fallbackReq1 = await rotator.getActiveAccount("gemini-4-neon-xhigh", undefined, "antigravity-agy");
+      assert.equal(fallbackReq1?.config.email, "fallback-3@agy.test");
+      const fallbackSwitchKey = `${model}::model:gemini-4-neon-xhigh`;
+      assert.equal(rotator.lastProviderActivity.get(fallbackSwitchKey)?.accountId, getAccountIdentity(rotator.accounts[2]));
+
+      // Suppose account 0 had a stale fallback lease in-flight and finishes after account 2 owns the fallback scope.
+      rotator.startRequest(rotator.accounts[0], model, "antigravity-agy", fallbackSwitchKey);
+      // Restore account 2 as activity owner (simulating account 2 took over after account 0).
+      const ownerTs = Date.now() + 5;
+      rotator.lastProviderActivity.set(fallbackSwitchKey, {
+        accountId: getAccountIdentity(rotator.accounts[2]),
+        email: "fallback-3@agy.test",
+        at: ownerTs,
+      });
+      rotator.finishRequest(rotator.accounts[0], model, "antigravity-agy");
+      assert.equal(rotator.lastProviderActivity.get(fallbackSwitchKey)?.accountId, getAccountIdentity(rotator.accounts[2]));
+      assert.equal(rotator.lastProviderActivity.get(fallbackSwitchKey)?.at, ownerTs);
+      rotator.finishRequest(fallbackReq1, model, "antigravity-agy");
+    } finally {
+      agyModelCatalog.clearForTest();
+      clearTimeout(rotator.stateSaveTimer);
+      rotator.stateSaveTimer = null;
+      rotator.clearRequestWaiterWake?.();
+    }
+  });
+
+  it("persists invalidProviders across restarts when credentials are unchanged and clears them when refreshToken changes", async () => {
+    const config = makeConfig();
+    config.accounts = [
+      {
+        email: "invalid-persist@example.com",
+        refreshToken: "rt-invalid-v1",
+        projectId: "proj-invalid-persist",
+        tier: "pro",
+      },
+      {
+        email: "healthy-persist@example.com",
+        refreshToken: "rt-healthy-v1",
+        projectId: "proj-healthy-persist",
+        tier: "pro",
+      },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+
+    let restartedSame: any;
+    let restartedChanged: any;
+    try {
+      rotator.markProviderInvalid(
+        rotator.accounts[0],
+        "google-antigravity",
+        "403 VALIDATION_REQUIRED",
+      );
+      await rotator.saveState();
+
+      const saved = JSON.parse(readFileSync(join(testDir, "state.json"), "utf-8"));
+      const identity = getAccountIdentity(rotator.accounts[0]);
+      assert.equal(
+        saved.invalidProvidersByAccount?.[identity]?.["google-antigravity"]?.reason,
+        "403 VALIDATION_REQUIRED",
+      );
+      assert.ok(
+        saved.invalidProvidersByAccount?.[identity]?.["google-antigravity"]?.credentialGenerationFingerprint,
+      );
+
+      restartedSame = new AccountRotator(config);
+      restartedSame.stopQuotaPolling();
+      assert.equal(
+        restartedSame.accounts[0].invalidProviders?.["google-antigravity"],
+        "403 VALIDATION_REQUIRED",
+      );
+      assert.equal(restartedSame.accounts[1].invalidProviders, undefined);
+
+      const rotatedConfig: Config = {
+        ...config,
+        accounts: [
+          {
+            ...config.accounts[0],
+            refreshToken: "rt-invalid-v2",
+          },
+          { ...config.accounts[1] },
+        ],
+      };
+      restartedChanged = new AccountRotator(rotatedConfig);
+      restartedChanged.stopQuotaPolling();
+      assert.equal(restartedChanged.accounts[0].invalidProviders, undefined);
+      await restartedChanged.saveState();
+    } finally {
+      clearTimeout(rotator.stateSaveTimer);
+      rotator.stateSaveTimer = null;
+      if (restartedSame) {
+        clearTimeout(restartedSame.stateSaveTimer);
+        restartedSame.stateSaveTimer = null;
+      }
+      if (restartedChanged) {
+        clearTimeout(restartedChanged.stateSaveTimer);
+        restartedChanged.stateSaveTimer = null;
+      }
+    }
+  });
+
+  it("prefers a verified 100% fresh account over an earlier-index unpolled (-1) account when neither has a running weekly timer", async () => {
+    const config = makeConfig();
+    config.routingPolicy = "sticky-quota";
+    config.accounts = [
+      {
+        email: "unpolled-first@agy.test",
+        refreshToken: "r0",
+        projectId: "p0",
+        tier: "pro",
+        provider: "antigravity-agy",
+        credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-unpolled", refreshToken: "r0" }],
+      },
+      {
+        email: "verified-fresh@agy.test",
+        refreshToken: "r1",
+        projectId: "p1",
+        tier: "pro",
+        provider: "antigravity-agy",
+        credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-verified", refreshToken: "r1" }],
+      },
+    ];
+    const rotator = new AccountRotator(config) as any;
+    rotator.stopQuotaPolling();
+    rotator.modelState.clear();
+    rotator.lastProviderActivity.clear();
+    rotator.defaultIndex = 0;
+    rotator.ensureValidToken = async () => {};
+    rotator.ensureValidTokenForModel = async () => {};
+
+    try {
+      const model = "agy:gemini";
+      rotator.accounts[0].quota = [];
+      rotator.accounts[0].lastQuotaPoll = 0;
+      rotator.accounts[1].quota = [
+        {
+          modelKey: model,
+          displayName: "AGY Gemini",
+          providerId: "antigravity-agy",
+          percentRemaining: 100,
+          resetTime: null,
+          timerType: "fresh",
+        },
+      ];
+      rotator.accounts[1].lastQuotaPoll = Date.now();
+
+      const diagnostics = rotator.buildRoutingDiagnostics(model, Date.now());
+      assert.equal(diagnostics.accounts[0].quota, -1);
+      assert.equal(diagnostics.accounts[1].quota, 100);
+      assert.equal(diagnostics.selectedEmail, "verified-fresh@agy.test");
+
+      const picked = rotator.pickBestModelAccount(model, Date.now(), -1);
+      assert.equal(picked?.config.email, "verified-fresh@agy.test");
+
+      const active = await rotator.getActiveAccount(model, undefined, "antigravity-agy");
+      assert.equal(active?.config.email, "verified-fresh@agy.test");
+      rotator.finishRequest(active, model, "antigravity-agy");
+    } finally {
+      clearTimeout(rotator.stateSaveTimer);
+      rotator.stateSaveTimer = null;
+      rotator.clearRequestWaiterWake?.();
+    }
+  });
 });

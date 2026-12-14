@@ -1088,6 +1088,23 @@ export class AccountRotator {
           ? state.disabledProvidersByAccount[getAccountIdentity(account)]
           : emailCounts.get(account.config.email) === 1 ? saved?.disabledProviders : undefined;
         if (disabledProviders?.length) account.disabledProviders = [...disabledProviders];
+        const savedInvalidProviders =
+          state.invalidProvidersByAccount?.[getAccountIdentity(account)];
+        if (savedInvalidProviders) {
+          for (const [pid, entry] of Object.entries(savedInvalidProviders)) {
+            if (!entry || typeof entry.reason !== "string" || !entry.reason) continue;
+            if (!hasCredential(account.config, pid)) continue;
+            const currentFingerprint = getCredentialGenerationFingerprint(account, pid);
+            if (
+              entry.credentialGenerationFingerprint &&
+              entry.credentialGenerationFingerprint !== currentFingerprint
+            ) {
+              continue;
+            }
+            account.invalidProviders ??= {};
+            account.invalidProviders[pid] = entry.reason;
+          }
+        }
       }
       this.migratePersistedQuotaStateKeys();
       // Cap explicit generic/non-Google cooldowns to 30 min. An unresolved key
@@ -1221,6 +1238,9 @@ export class AccountRotator {
     }
 
     const disabledProvidersByAccount: Record<string, string[]> = {};
+    const invalidProvidersByAccount: NonNullable<
+      PersistedState["invalidProvidersByAccount"]
+    > = {};
     const state: PersistedState = {
       dynamicModelSnapshots: dynamicCatalog.getPersistedSnapshots(
         this.accounts.filter((account) => !account.disabled && !account.flagged &&
@@ -1298,7 +1318,24 @@ export class AccountRotator {
     const now = Date.now();
     for (const account of this.accounts) {
       this.pruneExpiredCooldowns(account, now);
-      disabledProvidersByAccount[getAccountIdentity(account)] = [...(account.disabledProviders ?? [])];
+      const accountId = getAccountIdentity(account);
+      disabledProvidersByAccount[accountId] = [...(account.disabledProviders ?? [])];
+      if (account.invalidProviders) {
+        const persistedInvalid: Record<
+          string,
+          { reason: string; credentialGenerationFingerprint?: string }
+        > = {};
+        for (const [pid, reason] of Object.entries(account.invalidProviders)) {
+          if (!reason || !hasCredential(account.config, pid)) continue;
+          persistedInvalid[pid] = {
+            reason,
+            credentialGenerationFingerprint: getCredentialGenerationFingerprint(account, pid),
+          };
+        }
+        if (Object.keys(persistedInvalid).length > 0) {
+          invalidProvidersByAccount[accountId] = persistedInvalid;
+        }
+      }
       state.accounts[account.config.email] = {
         totalRequests: account.totalRequests,
         dailyRequestCount: account.dailyRequestCount,
@@ -1321,6 +1358,9 @@ export class AccountRotator {
           : {}),
         ...(account.lastQuotaPoll > 0 ? { lastQuotaPoll: account.lastQuotaPoll } : {}),
       };
+    }
+    if (Object.keys(invalidProvidersByAccount).length > 0) {
+      state.invalidProvidersByAccount = invalidProvidersByAccount;
     }
     try {
       await setCachedState(state);
@@ -2243,6 +2283,11 @@ export class AccountRotator {
       if (partialNew && partialCur && candidate.quota !== current.quota) {
         return candidate.quota < current.quota;
       }
+    }
+    const candKnownQuota = candidate.quota > 0;
+    const currKnownQuota = current.quota > 0;
+    if (candKnownQuota !== currKnownQuota) {
+      return candKnownQuota;
     }
     return false;
   }
@@ -6289,6 +6334,48 @@ export class AccountRotator {
     this.consumeTokenBucket(account, Date.now());
   }
 
+  private isSwitchScopeOwnedByAccount(
+    modelKey: string,
+    switchScope: string,
+    ownerAccountId: string,
+  ): boolean {
+    if (modelKey === "__default__") return false;
+    if (switchScope.includes("::model:")) {
+      const poolPrefix = `${modelKey}::`;
+      for (const [fallbackKey, entry] of this.modelScopedFallbackState.entries()) {
+        if (entry.poolKey !== modelKey || !fallbackKey.startsWith(poolPrefix)) {
+          continue;
+        }
+        const rest = fallbackKey.slice(poolPrefix.length);
+        const sepIdx = rest.indexOf("::");
+        if (sepIdx < 0) continue;
+        const fallbackProviderId = rest.slice(0, sepIdx);
+        const fallbackModelId = rest.slice(sepIdx + 2);
+        if (!fallbackModelId) continue;
+        const expectedSwitchKey = this.resolveModelFallbackSwitchKey(
+          modelKey,
+          fallbackProviderId || getProviderIdForPoolKey(modelKey),
+          { providerId: fallbackProviderId, modelId: fallbackModelId },
+        );
+        const defaultProviderSwitchKey = this.resolveModelFallbackSwitchKey(
+          modelKey,
+          getProviderIdForPoolKey(modelKey),
+          { providerId: fallbackProviderId, modelId: fallbackModelId },
+        );
+        if (
+          expectedSwitchKey === switchScope ||
+          defaultProviderSwitchKey === switchScope
+        ) {
+          return entry.activeAccountId === ownerAccountId;
+        }
+      }
+      return false;
+    }
+    const state = this.modelState.get(modelKey);
+    const active = state ? this.accounts[state.activeAccountIndex] : undefined;
+    return Boolean(active && getAccountIdentity(active) === ownerAccountId);
+  }
+
   finishRequest(account: AccountRuntime, modelKey?: string, providerId?: string): void {
     const key = modelKey ?? "__default__";
     const requestProviderId = providerId ?? getProviderIdForPoolKey(key);
@@ -6302,7 +6389,29 @@ export class AccountRotator {
     if (queue && queue.length === 0) {
       this.activeSwitchScopesByLease.delete(leaseKey);
     }
-    this.recordProviderAccountActivity(account, switchScope);
+    const now = Date.now();
+    const isDepartingAccount =
+      account.disabled ||
+      account.flagged ||
+      Boolean(account.invalidProviders?.[requestProviderId]) ||
+      this.isProviderOffForAccount(account, requestProviderId) ||
+      (account.cooldownsByModel["__default__"] ?? 0) > now ||
+      (account.providerCooldowns?.[requestProviderId] ?? 0) > now ||
+      (key !== "__default__" && this.getAccountModelCooldown(account, key) > now) ||
+      (key !== "__default__" && this.getModelQuota(account, key) === 0);
+    const existingActivity = this.lastProviderActivity.get(switchScope);
+    const sameAccountAlreadyRecorded =
+      existingActivity !== undefined && existingActivity.accountId === accountId;
+    const anotherAccountNowOwnsScope =
+      existingActivity !== undefined &&
+      existingActivity.accountId !== accountId &&
+      this.isSwitchScopeOwnedByAccount(key, switchScope, existingActivity.accountId);
+    if (
+      !(isDepartingAccount && sameAccountAlreadyRecorded) &&
+      !anotherAccountNowOwnsScope
+    ) {
+      this.recordProviderAccountActivity(account, switchScope, now);
+    }
     if (isOllamaQuotaPoolKey(key) || requestProviderId === "ollama") return;
     account.inFlightByModel[key] = Math.max(
       0,

@@ -183,7 +183,11 @@ export function isModelCapacityExhaustedError(errorText: string): boolean {
 	if (parsed.metadataReasons.some((r) => r.toUpperCase() === "MODEL_CAPACITY_EXHAUSTED")) {
 		return true;
 	}
-	return errorText.toLowerCase().includes("model_capacity_exhausted");
+	const lower = errorText.toLowerCase();
+	return (
+		lower.includes("model_capacity_exhausted") ||
+		lower.includes("no capacity available for model")
+	);
 }
 
 export function classifyRateLimitReason(errorText: string, status?: number): RateLimitReason {

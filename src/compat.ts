@@ -38,6 +38,7 @@ import {
 import type { AccountRotator } from "./rotator.js";
 import {
   attachClientAbortController,
+  PreFlushStreamError,
   withRotation,
   flattenHeaders,
   type RequestBody,
@@ -394,10 +395,19 @@ const compatLogger = logger.child("compat");
 
 const VALIDATION_LOG_MAX_CHARS = 200;
 
+export interface CompatStreamSession {
+  id: string;
+  created: number;
+  headersAndIntroSent: boolean;
+  allowRetryBeforeOutput: boolean;
+  stopKeepalive?: () => void;
+}
+
 export interface CompatStreamOptions {
   idleTimeoutMs?: number;
   backpressureTimeoutMs?: number;
   keepaliveIntervalMs?: number;
+  session?: CompatStreamSession;
 }
 
 export function logValidationFailure(scope: string, payload: unknown): void {
@@ -931,11 +941,12 @@ export async function streamCompatSse(
   let responseId: string | undefined;
   let toolCallIndex = 0;
 
-  const created = Math.floor(Date.now() / 1000);
+  const created = options.session?.created ?? Math.floor(Date.now() / 1000);
   const id =
-    format === "openai"
+    options.session?.id ??
+    (format === "openai"
       ? `chatcmpl-${Date.now().toString(36)}`
-      : `msg_${Date.now().toString(36)}`;
+      : `msg_${Date.now().toString(36)}`);
 
   const openaiToolCalls: OpenAIToolCall[] = [];
   let anthropicActiveBlockIndex = -1;
@@ -958,30 +969,42 @@ export async function streamCompatSse(
     compression: getCompressionHeaderOpts(compressionStats),
   });
 
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-    "X-Accel-Buffering": "no",
-    ...rotatorHeaders,
-  });
-  const stopKeepalive = startSseKeepalive(
-    res,
-    options.keepaliveIntervalMs ?? rotator?.getConfig?.()?.sseKeepaliveIntervalMs,
-  );
+  if (!options.session?.headersAndIntroSent && !res.headersSent) {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      ...rotatorHeaders,
+    });
+    if (format === "openai") {
+      res.write(
+        `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
+      );
+    } else if (format === "anthropic") {
+      res.write(
+        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`,
+      );
+    }
+    if (options.session) {
+      options.session.headersAndIntroSent = true;
+    }
+  }
 
-  if (format === "openai") {
-    res.write(
-      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`,
-    );
-  } else if (format === "anthropic") {
-    res.write(
-      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })}\n\n`,
-    );
+  let stopLocalKeepalive: (() => void) | undefined;
+  const keepaliveIntervalMs =
+    options.keepaliveIntervalMs ?? rotator?.getConfig?.()?.sseKeepaliveIntervalMs;
+  if (options.session) {
+    if (!options.session.stopKeepalive) {
+      options.session.stopKeepalive = startSseKeepalive(res, keepaliveIntervalMs);
+    }
+  } else {
+    stopLocalKeepalive = startSseKeepalive(res, keepaliveIntervalMs);
   }
 
   let tailBuffer = "";
   let reqClosed = false;
+  let hasEmittedModelOutput = false;
   let streamError: string | undefined;
   let upstreamFinishReason: string | undefined;
   interface OpenAiStreamingToolState {
@@ -1014,6 +1037,7 @@ export async function streamCompatSse(
       const deltaText =
         typeof message.content === "string" ? message.content : "";
       if (deltaText) {
+        hasEmittedModelOutput = true;
         text += deltaText;
         if (format === "openai") {
           res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: deltaText }, finish_reason: null }] })}\n\n`);
@@ -1034,6 +1058,7 @@ export async function streamCompatSse(
       if (Array.isArray(message.tool_calls)) {
         for (const tc of message.tool_calls) {
           if (!isRecord(tc) || !isRecord(tc.function)) continue;
+          hasEmittedModelOutput = true;
           const name =
             typeof tc.function.name === "string" ? tc.function.name : "unknown";
           const args =
@@ -1103,6 +1128,7 @@ export async function streamCompatSse(
       const deltaText = typeof delta.content === "string" ? delta.content : "";
 
       if (reasoningText) {
+        hasEmittedModelOutput = true;
         if (format === "openai") {
           res.write(
             `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { reasoning_content: reasoningText }, finish_reason: null }] })}\n\n`,
@@ -1127,6 +1153,7 @@ export async function streamCompatSse(
       }
 
       if (deltaText) {
+        hasEmittedModelOutput = true;
         text += deltaText;
         if (format === "openai") {
           res.write(
@@ -1156,6 +1183,7 @@ export async function streamCompatSse(
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
           if (!isRecord(tc) || !isRecord(tc.function)) continue;
+          hasEmittedModelOutput = true;
           const tcIndex = typeof tc.index === "number" ? tc.index : 0;
           let state = openAiStreamingTools.get(tcIndex);
           if (!state) {
@@ -1325,6 +1353,7 @@ export async function streamCompatSse(
               const part = geminiResponsePartToCompat(rawPart);
               if (!part) continue;
               if (typeof part.text === "string" && part.text) {
+                hasEmittedModelOutput = true;
                 if (part.thought === true) {
                   // Thought block → reasoning_content (OpenAI) or thinking_delta (Anthropic)
                   if (format === "openai") {
@@ -1375,6 +1404,7 @@ export async function streamCompatSse(
                   }
                 }
               } else if (isRecord(part.functionCall)) {
+                hasEmittedModelOutput = true;
                 const fc = part.functionCall;
                 const name = typeof fc.name === "string" ? fc.name : "unknown";
                 const args =
@@ -1454,6 +1484,8 @@ export async function streamCompatSse(
         }
   };
 
+  let rawStreamErr: unknown;
+  let shouldDeferRetry: boolean;
   try {
     for await (const chunk of nodeStream) {
       if (reqClosed) {
@@ -1483,6 +1515,7 @@ export async function streamCompatSse(
     }
   } catch (err) {
     if (!reqClosed) {
+      rawStreamErr = err;
       streamError ??= redactSensitive(String(err)).slice(0, 200);
       compatLogger.warn(
         `Stream read error: ${streamError}`,
@@ -1491,9 +1524,27 @@ export async function streamCompatSse(
     }
   } finally {
     idleGuard.clear();
-    stopKeepalive();
     req.off("aborted", closeUpstreamForClient);
     responseEvents.off?.("close", onResClose);
+    shouldDeferRetry = Boolean(
+      options.session?.allowRetryBeforeOutput &&
+        rawStreamErr !== undefined &&
+        !hasEmittedModelOutput &&
+        !reqClosed &&
+        !res.writableEnded &&
+        !res.destroyed,
+    );
+    if (!shouldDeferRetry) {
+      if (options.session) {
+        options.session.stopKeepalive?.();
+        options.session.stopKeepalive = undefined;
+      } else {
+        stopLocalKeepalive?.();
+      }
+    }
+  }
+  if (shouldDeferRetry) {
+    throw new PreFlushStreamError(rawStreamErr);
   }
 
   if (upstream === "ollama" && !reqClosed && !streamError && !text.trim() && toolCallIndex === 0 && !anthropicHasToolUse) {
@@ -2581,6 +2632,18 @@ async function completeViaRotator(
   const windowMs = cfg?.idempotencyWindowMs ?? 2000;
   const shouldDedup = enabled && streamMode === "none" && !idempotencyManager.isOptedOut(req);
   const { controller, cleanup } = attachClientAbortController(req, res);
+  const streamSession: CompatStreamSession | undefined =
+    streamMode !== "none"
+      ? {
+          id:
+            streamMode === "openai"
+              ? `chatcmpl-${Date.now().toString(36)}`
+              : `msg_${Date.now().toString(36)}`,
+          created: Math.floor(Date.now() / 1000),
+          headersAndIntroSent: false,
+          allowRetryBeforeOutput: true,
+        }
+      : undefined;
 
   const runWithRotation = () =>
     withRotation(
@@ -2647,6 +2710,7 @@ async function completeViaRotator(
             rotator,
             options?.compressionStats,
             upstreamFormat(context),
+            { session: streamSession },
           );
           if (completion.inputTokens > 0 || completion.outputTokens > 0) {
             rotator.recordTokenUsage(
@@ -2717,6 +2781,17 @@ async function completeViaRotator(
       outcome = await runWithRotation();
     }
   } finally {
+    streamSession?.stopKeepalive?.();
+    if (streamSession) streamSession.stopKeepalive = undefined;
+    if (
+      streamMode !== "none" &&
+      res.headersSent &&
+      !res.writableEnded &&
+      !res.destroyed &&
+      controller.signal.aborted
+    ) {
+      res.end();
+    }
     cleanup();
   }
 
@@ -2727,13 +2802,28 @@ async function completeViaRotator(
         `Compat upstream 404 endpoint=${outcome.endpoint || "unknown"} ${summarizeCompatRequest(body)} error=${(outcome.errorText || "").slice(0, 300)}`,
       );
     }
+    if (
+      streamMode !== "none" &&
+      res.headersSent &&
+      !res.writableEnded &&
+      !res.destroyed
+    ) {
+      if (!controller.signal.aborted) {
+        writeCompatStreamError(
+          res,
+          streamMode,
+          outcome.errorText || "Upstream error",
+        );
+      }
+      res.end();
+    }
     return {
       completion: { text: "", inputTokens: 0, outputTokens: 0 },
       status: outcome.status,
       errorText: outcome.retryAfterMs
         ? `${outcome.errorText}; retryAfterMs=${outcome.retryAfterMs}`
         : outcome.errorText,
-      streamed: false,
+      streamed: streamMode !== "none" && res.headersSent,
       context: outcome.context,
       isDeduplicated,
       compressionStats: options?.compressionStats,

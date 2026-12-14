@@ -104,6 +104,7 @@ import { resolveModelRoute, type ModelCatalogSource } from "../src/model-catalog
 import { AccountRotator, getAccountIdentity } from "../src/rotator.js";
 import { serveRefreshQuotaApi } from "../src/dashboard.js";
 import { classifyUpstreamResponse } from "../src/proxy.js";
+import { isModelCapacityExhaustedError } from "../src/rate-limit-parser.js";
 import { getCachedState, initDb, setCachedState } from "../src/db-store.js";
 import type { Config } from "../src/types.js";
 
@@ -2905,6 +2906,384 @@ describe("antigravity-agy provider", () => {
         assert.equal(markErrorCalls, 0);
         assert.equal(exhaustedCalls.length, 1);
         assert.ok(exhaustedCalls[0]!.cooldownMs >= (3 * 3600 + 25 * 60) * 1000);
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    const makeAgyRetryAccount = (email: string): AccountRuntime =>
+      ({
+        config: {
+          email,
+          label: email,
+          provider: ANTIGRAVITY_AGY_PROVIDER_ID,
+          tier: "pro",
+          credentials: [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, refreshToken: `rt-${email}` }],
+        },
+        accessToken: "test-token",
+        tokenExpires: Date.now() + 60_000,
+        quota: [],
+        cooldownsByModel: {},
+        lastQuotaPoll: 0,
+        lastUsed: 0,
+        lastError: null,
+        consecutiveErrors: 0,
+        disabled: false,
+        flagged: false,
+        inFlightRequests: 0,
+        inFlightByModel: {},
+        healthScore: 1,
+        tokenBucket: { tokens: 50, lastRefillAt: Date.now() },
+      }) as unknown as AccountRuntime;
+
+    it("recognizes AGY 503 No capacity available for model as MODEL_CAPACITY_EXHAUSTED, rotates without markError, and backs off during switch cooldown", async () => {
+      const capMsg =
+        "transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-hydrogen-high on the server";
+      assert.equal(isModelCapacityExhaustedError(capMsg), true);
+      assert.equal(
+        isModelCapacityExhaustedError(
+          JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: capMsg } }),
+        ),
+        true,
+      );
+      assert.equal(
+        isModelCapacityExhaustedError("LanguageServer RPC GetModelResponse timed out after 240000ms"),
+        false,
+      );
+
+      const classified = await classifyUpstreamResponse(
+        mapRpcErrorToResponse(new AgyRpcError("unavailable", capMsg)),
+        "https://127.0.0.1:46010",
+        makeAgyRetryAccount("classify@agy.test"),
+        "gemini-4-hydrogen-high",
+        AGY_QUOTA_POOL_GEMINI,
+        ANTIGRAVITY_AGY_PROVIDER_ID,
+      );
+      assert.equal(classified.kind, "rotate-on-5xx");
+      if (classified.kind === "rotate-on-5xx") {
+        assert.equal(classified.httpStatus, 503);
+      }
+
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+
+      try {
+        // 1. Immediate rotation when replacement account is ready (no markError)
+        const acc1 = makeAgyRetryAccount("cap1@agy.test");
+        const acc2 = makeAgyRetryAccount("cap2@agy.test");
+        let activeIdx = 0;
+        const accounts = [acc1, acc2];
+        let markErrorCalls = 0;
+        let rotateCalls = 0;
+        const attempted: string[] = [];
+
+        antigravityAgyAdapter.forwardRequest = async (acc) => {
+          attempted.push(acc.config.email);
+          if (acc.config.email === "cap1@agy.test") {
+            return {
+              endpoint: "https://127.0.0.1:46011",
+              response: mapRpcErrorToResponse(new AgyRpcError("unavailable", capMsg)),
+            };
+          }
+          return {
+            endpoint: "https://127.0.0.1:46012",
+            response: new Response(
+              'data: {"candidates":[{"content":{"parts":[{"text":"capacity-ok"}]},"finishReason":"STOP"}]}\n\n',
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            ),
+          };
+        };
+
+        const rotator = {
+          getConfig: () => ({
+            routingPolicy: "sticky-quota",
+            streamRecoveryMaxRetries: 3,
+            accounts: accounts.map((a) => a.config),
+          }),
+          getAccountCount: () => accounts.length,
+          getOllamaModels: () => [],
+          getCodexModels: () => [],
+          getAgyModels: () => ["gemini-4-hydrogen-high"],
+          resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+          getActiveAccount: async () => accounts[activeIdx],
+          finishRequest: () => {},
+          recordRequest: () => false,
+          markExhausted: () => {},
+          recordProvider429: () => {},
+          rotateToNext: async () => {
+            rotateCalls += 1;
+            activeIdx = Math.min(activeIdx + 1, accounts.length - 1);
+            return accounts[activeIdx];
+          },
+          getRetryAfterMs: () => 0,
+          getConversationLink: () => null,
+          linkConversation: () => {},
+          recordProxyEvent: () => {},
+          getSafetyJitterMs: () => 0,
+          getGlobalDelayMs: () => 0,
+          recordUpstreamAttempt: () => {},
+          markError: () => {
+            markErrorCalls += 1;
+          },
+        } as unknown as AccountRotator;
+
+        const outcome = await withRotation(
+          rotator,
+          "gemini-4-hydrogen-high",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-high",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => res.text(),
+        );
+        assert.equal(outcome.ok, true);
+        if (outcome.ok) {
+          assert.match(outcome.result, /capacity-ok/);
+        }
+        assert.deepEqual(attempted, ["cap1@agy.test", "cap2@agy.test"]);
+        assert.equal(markErrorCalls, 0);
+        assert.equal(rotateCalls, 1);
+
+        // 2. Switch-cooldown pending: sleeps >=1000ms backoff before retry instead of hammering
+        attempted.length = 0;
+        markErrorCalls = 0;
+        let pendingCooldown = false;
+        let currentAcc = acc1;
+        let cooldownCalls = 0;
+        const cooldownRotator = {
+          ...rotator,
+          getActiveAccount: async () => {
+            if (pendingCooldown) {
+              pendingCooldown = false;
+              currentAcc = acc2;
+            }
+            return currentAcc;
+          },
+          rotateToNext: async () => {
+            pendingCooldown = true;
+            return null;
+          },
+          hasPendingSwitchCooldown: () => {
+            cooldownCalls += 1;
+            return pendingCooldown;
+          },
+        } as unknown as AccountRotator;
+
+        const startedAt = Date.now();
+        const cooldownOutcome = await withRotation(
+          cooldownRotator,
+          "gemini-4-hydrogen-high",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-high",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => res.text(),
+        );
+        const elapsedMs = Date.now() - startedAt;
+        assert.equal(cooldownOutcome.ok, true);
+        assert.ok(elapsedMs >= 900, `expected >=1000ms switch-cooldown backoff, got ${elapsedMs}ms`);
+        assert.equal(cooldownCalls, 1);
+        assert.equal(markErrorCalls, 0);
+        assert.deepEqual(attempted, ["cap1@agy.test", "cap2@agy.test"]);
+
+        // 3. Aborting during switch-cooldown backoff exits promptly with 499
+        attempted.length = 0;
+        pendingCooldown = false;
+        currentAcc = acc1;
+        const abortController = new AbortController();
+        const abortStart = Date.now();
+        setTimeout(() => abortController.abort(), 30);
+        const abortOutcome = await withRotation(
+          cooldownRotator,
+          "gemini-4-hydrogen-high",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-high",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => res.text(),
+          abortController.signal,
+        );
+        const abortElapsedMs = Date.now() - abortStart;
+        assert.equal(abortOutcome.ok, false);
+        assert.equal(abortOutcome.status, 499);
+        assert.ok(abortElapsedMs < 500, `expected prompt abort during backoff, took ${abortElapsedMs}ms`);
+      } finally {
+        antigravityAgyAdapter.forwardRequest = originalForward;
+        antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
+      }
+    });
+
+    it("fast-recovers AGY 503 DEADLINE_EXCEEDED on retries === 0 without markError or rotateToNext, and marks/rotates if it repeats on retry", async () => {
+      const originalForward = antigravityAgyAdapter.forwardRequest;
+      const originalEnsureToken = antigravityAgyAdapter.ensureValidToken;
+      antigravityAgyAdapter.ensureValidToken = async () => {};
+
+      try {
+        // Case A: DEADLINE_EXCEEDED on first attempt (retries === 0) retries immediately on same account
+        const acc1 = makeAgyRetryAccount("deadline1@agy.test");
+        const acc2 = makeAgyRetryAccount("deadline2@agy.test");
+        let accounts = [acc1, acc2];
+        let activeIdx = 0;
+        let markErrorCalls = 0;
+        let rotateCalls = 0;
+        let finishCalls = 0;
+        const attempted: string[] = [];
+        const proxyLogs: string[] = [];
+        let callIndex = 0;
+
+        antigravityAgyAdapter.forwardRequest = async (acc) => {
+          attempted.push(acc.config.email);
+          callIndex += 1;
+          if (callIndex === 1) {
+            return {
+              endpoint: "https://127.0.0.1:46021",
+              response: mapRpcErrorToResponse(
+                new AgyRpcError(
+                  "deadline_exceeded",
+                  "LanguageServer RPC GetModelResponse timed out after 240000ms",
+                ),
+              ),
+            };
+          }
+          return {
+            endpoint: "https://127.0.0.1:46022",
+            response: new Response(
+              'data: {"candidates":[{"content":{"parts":[{"text":"fresh-worker-ok"}]},"finishReason":"STOP"}]}\n\n',
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            ),
+          };
+        };
+
+        const createRotator = () =>
+          ({
+            getConfig: () => ({
+              routingPolicy: "sticky-quota",
+              streamRecoveryMaxRetries: 3,
+              accounts: accounts.map((a) => a.config),
+            }),
+            getAccountCount: () => accounts.length,
+            getOllamaModels: () => [],
+            getCodexModels: () => [],
+            getAgyModels: () => ["gemini-4-hydrogen-high"],
+            resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+            getActiveAccount: async () => accounts[activeIdx],
+            finishRequest: () => {
+              finishCalls += 1;
+            },
+            recordRequest: () => false,
+            markExhausted: () => {},
+            recordProvider429: () => {},
+            rotateToNext: async () => {
+              rotateCalls += 1;
+              if (activeIdx >= accounts.length - 1) return null;
+              activeIdx += 1;
+              return accounts[activeIdx];
+            },
+            getRetryAfterMs: () => 0,
+            getConversationLink: () => null,
+            linkConversation: () => {},
+            recordProxyEvent: (msg: string) => {
+              proxyLogs.push(msg);
+            },
+            getSafetyJitterMs: () => 0,
+            getGlobalDelayMs: () => 0,
+            recordUpstreamAttempt: () => {},
+            markError: () => {
+              markErrorCalls += 1;
+            },
+          }) as unknown as AccountRotator;
+
+        const firstOutcome = await withRotation(
+          createRotator(),
+          "gemini-4-hydrogen-high",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-high",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => res.text(),
+        );
+        assert.equal(firstOutcome.ok, true);
+        if (firstOutcome.ok) {
+          assert.match(firstOutcome.result, /fresh-worker-ok/);
+        }
+        assert.deepEqual(attempted, ["deadline1@agy.test", "deadline1@agy.test"]);
+        assert.equal(markErrorCalls, 0);
+        assert.equal(rotateCalls, 0);
+        assert.equal(finishCalls, 2);
+        assert.ok(
+          proxyLogs.some((m) =>
+            m.includes("AGY language_server RPC timed out (worker recycled); retrying immediately on fresh worker"),
+          ),
+        );
+
+        // Case B: DEADLINE_EXCEEDED repeats on retry (retries > 0) -> calls markError and rotates
+        accounts = [acc1, acc2];
+        activeIdx = 0;
+        markErrorCalls = 0;
+        rotateCalls = 0;
+        finishCalls = 0;
+        attempted.length = 0;
+
+        antigravityAgyAdapter.forwardRequest = async (acc) => {
+          attempted.push(acc.config.email);
+          if (acc.config.email === "deadline1@agy.test") {
+            return {
+              endpoint: "https://127.0.0.1:46023",
+              response: mapRpcErrorToResponse(
+                new AgyRpcError(
+                  "deadline_exceeded",
+                  "LanguageServer RPC GetModelResponse timed out after 240000ms",
+                ),
+              ),
+            };
+          }
+          return {
+            endpoint: "https://127.0.0.1:46024",
+            response: new Response(
+              'data: {"candidates":[{"content":{"parts":[{"text":"rotated-after-repeat"}]},"finishReason":"STOP"}]}\n\n',
+              { status: 200, headers: { "content-type": "text/event-stream" } },
+            ),
+          };
+        };
+
+        const repeatOutcome = await withRotation(
+          createRotator(),
+          "gemini-4-hydrogen-high",
+          {},
+          {
+            project: "",
+            model: "gemini-4-hydrogen-high",
+            providerId: ANTIGRAVITY_AGY_PROVIDER_ID,
+            request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
+          },
+          async (res) => res.text(),
+        );
+        assert.equal(repeatOutcome.ok, true);
+        if (repeatOutcome.ok) {
+          assert.match(repeatOutcome.result, /rotated-after-repeat/);
+        }
+        assert.deepEqual(attempted, [
+          "deadline1@agy.test",
+          "deadline1@agy.test",
+          "deadline2@agy.test",
+        ]);
+        assert.equal(markErrorCalls, 1);
+        assert.equal(rotateCalls, 1);
+        assert.equal(finishCalls, 3);
       } finally {
         antigravityAgyAdapter.forwardRequest = originalForward;
         antigravityAgyAdapter.ensureValidToken = originalEnsureToken;
