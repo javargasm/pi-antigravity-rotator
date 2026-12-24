@@ -256,6 +256,7 @@ import {
   handleOpenAIResponsesDelete,
   handleOpenAIResponsesInputItems,
   handleOpenAIResponsesRetrieve,
+  handleOpenAIImagesGenerations,
   serveGeminiModels,
   serveOpenAIModels,
 } from "./compat.js";
@@ -1813,7 +1814,7 @@ export async function withRotation<T>(
     resolveQuotaModelKey(applyModelAlias(model));
   if (
     (providerId === DEFAULT_PROVIDER ||
-      (!providerId && (modelQuotaFamily === "claude" || modelQuotaFamily === "gemini" ||
+      (!providerId && (modelQuotaFamily === "claude" || modelQuotaFamily === "gemini" || modelQuotaFamily === "gemini-image" ||
         dynamicCatalog.wasDiscovered(model) || dynamicCatalog.wasDiscovered(applyModelAlias(model))))) &&
     !isDynamicallyAvailableAntigravityModel(model)
   ) {
@@ -4023,6 +4024,23 @@ export function startProxy(
           JSON.stringify({
             error: {
               message: "Internal OpenAI compat error",
+              type: "server_error",
+            },
+          }),
+        );
+      });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/v1/images/generations") {
+      handleOpenAIImagesGenerations(req, res, rotator).catch((err) => {
+        log(`OpenAI images error: ${err}`, rotator, "error");
+        if (!res.headersSent)
+          res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              message: "Internal OpenAI images error",
               type: "server_error",
             },
           }),

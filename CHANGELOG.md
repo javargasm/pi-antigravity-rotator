@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [4.9.1] - 2026-12-20
+
+### Added
+
+- **OpenAI-compatible `POST /v1/images/generations`**: Accepts `{prompt, model?, n?, size?, response_format?, output_format?}` (model defaults to `gemini-nano-banana-3`, `n` 1–10, only `b64_json` supported) and returns `{created, data: [{b64_json}], usage}` by issuing one native Gemini `generateContent` request per image (`responseModalities: ["IMAGE"]`) through the rotator and surfacing the upstream `inlineData` parts. Non-square `size` values map to a Gemini `imageConfig.aspectRatio`; non-image models and `model: "auto"` are rejected with `400`.
+
+### Fixed
+
+- **`gpt-6-luna` no longer disappears from Codex routing at the policy review date**: the documented-Free rule for `gpt-6-luna` carried `reviewAfter: "2026-12-20"`, so from `2026-12-20T00:00:00Z` `evaluateModelAccess` returned `unknown` and every multi-provider Free account (no declared Codex plan) was marked ineligible before quota was consulted — production returned `503 All accounts exhausted or disabled` despite 23 accounts holding 50–100% Codex quota, while dashboard diagnostics (which skip the access-policy scope) still reported them available. Re-verified against the OpenAI Help Center article (Free/Go use GPT-6 Luna, including desktop Codex) and extended the Luna rule to `reviewAfter: "2027-03-20"` with regression tests pinning the boundary; the `gpt-5.6-terra` rule is unchanged (the article now describes Terra as retired for most users).
+- **Image-model quota exhaustion no longer drains the Gemini text pool**: `gemini-nano-banana-3` and other image-generation models shared the `gemini` quota bucket, so an upstream weekly `429 RESOURCE_EXHAUSTED` (multi-day retry) marked every tried account's whole Gemini pool exhausted — text models like `gemini-3.8-flash` then short-circuited with the identical retry despite never reaching upstream (live incident 2026-12-15 after just 2 successful generations). Image models now resolve to their own `gemini-image` pool (`isImageGenerationModel` canonical in `types.ts`, `QUOTA_MODEL_KEYS["gemini-image"]`, `inferFamilyAndPool`, summary-pool mapping guard, and deterministic guards in `resolveAccountPoolKey`/`resolveQuotaLookupKey`/`resolveAccountQuotaStateKey`), cooldowns and quota aggregation stay scoped, weekly-reset priority and shared-sticky handling are preserved, and image models are excluded from text kickstart probes. Persisted `gemini` cooldowns from before the fix remain until their expiry unless cleared.
+- **Image-generation models work through the compat routes**: Gemini image-only models (`gemini-nano-banana-3`, `imagen-*`, `*-image`) rejected upstream with `400 max_output_tokens is not supported for this model` because the OpenAI Chat / Responses / Anthropic translators injected `maxOutputTokens` and `thinkingConfig` defaults. `openAIToAntigravityBody` now detects image models (`isImageGenerationModel`), omits both fields, and sends `generationConfig.responseModalities: ["IMAGE"]` (honoring a client-provided `response_modalities`/`responseModalities` when present). Text models are unchanged. Verified live against production: native `generateContent` returned a `1024x1024` JPEG `inlineData` part for `gemini-nano-banana-3`.
+
+- **Switch-cooldown deferrals retry through the queue instead of failing prematurely**: When `accountSwitchCooldownMs` defers a rotation after `429 RESOURCE_EXHAUSTED`, `401`, `403`, `503`, `5xx`, or transport errors, the failure handlers now check `hasPendingSwitchCooldown` (with `autoScope` propagated to `getRetryAfterMs` and deferred-error processing) and retry via `getActiveAccount`, so the request queues for the switch cooldown and completes on the replacement account instead of returning an immediate `429`/`503`. `rotateModel` also clears stale `providerSwitchCooldownUntil` entries when no eligible candidate remains.
+- **Interleaved tool results stay atomic when folding AGY histories**: `groupTurnUnits` now maps each `ROLE_TOOL` message to its nearest preceding `ROLE_MODEL` declaration and closes units transitively, so tool calls and results separated by `USER` turns fold together instead of orphaning results at the 256-message boundary (`400 INVALID_ARGUMENT: tool_call_id does not match an earlier tool call`). Remaining orphaned `ROLE_TOOL` messages are downgraded to `ROLE_USER` summary entries with a warning log.
+
+### Contributors
+
+- Thanks to [@javargasm](https://github.com/javargasm) for retrying switch-cooldown deferrals through the queue instead of failing prematurely ([PR #62](https://github.com/tuxevil/tuxevil-rotator/pull/62)) and for keeping interleaved AGY tool results atomic when folding histories ([PR #63](https://github.com/tuxevil/tuxevil-rotator/pull/63)).
+
 ## [4.9.0] - 2026-12-13
 
 ### Added

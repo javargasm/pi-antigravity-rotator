@@ -30,6 +30,8 @@ import {
   MAX_QUOTA_POLL_INTERVAL_MS,
   MIN_QUOTA_POLL_INTERVAL_MS,
   QUOTA_MODEL_KEYS,
+  IMAGE_QUOTA_POOL_KEY,
+  isImageGenerationModel,
   resolveQuotaModelKey,
   resolveDisplayModelKey,
 } from "./types.js";
@@ -1939,6 +1941,7 @@ export class AccountRotator {
     account: AccountRuntime,
     modelKey: string,
   ): string {
+    if (isImageGenerationModel(modelKey)) return IMAGE_QUOTA_POOL_KEY;
     const accountId = getAccountIdentity(account);
     const dynamicForAccount = dynamicCatalog.resolveQuotaPoolForAccount(
       accountId,
@@ -2182,7 +2185,9 @@ export class AccountRotator {
       lower === AGY_QUOTA_POOL_CLAUDE ||
       lower === AGY_QUOTA_POOL_GEMINI ||
       lower === "claude" ||
-      lower === "gemini"
+      lower === "gemini" ||
+      lower === IMAGE_QUOTA_POOL_KEY ||
+      isImageGenerationModel(lower)
     );
   }
 
@@ -6573,6 +6578,7 @@ export class AccountRotator {
 
   private resolveAccountQuotaStateKey(account: AccountRuntime, modelKey: string): string {
     const normalized = modelKey.trim().toLowerCase();
+    if (isImageGenerationModel(normalized)) return IMAGE_QUOTA_POOL_KEY;
     const accountId = getAccountIdentity(account);
     const accountPool = dynamicCatalog.resolveQuotaPoolForAccount(accountId, modelKey);
     if (
@@ -6618,6 +6624,12 @@ export class AccountRotator {
     const scopedProvider =
       providerId && providerId !== DEFAULT_PROVIDER ? providerId : undefined;
     if (!scopedProvider) {
+      // Image models have their own quota pool: their weekly exhaustion
+      // (multi-day retry) must never cooldown the Gemini text pool, and
+      // text-pool cooldowns must not block image requests either.
+      if (isImageGenerationModel(key)) {
+        return this.resolvePoolKey(account, IMAGE_QUOTA_POOL_KEY);
+      }
       const kickstartPool = QUOTA_POOL_FOR_KICKSTART_MODEL[key];
       if (kickstartPool) return this.resolvePoolKey(account, kickstartPool);
       const accountId = getAccountIdentity(account);
