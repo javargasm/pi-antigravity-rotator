@@ -12,7 +12,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -86,6 +86,19 @@ export function resolveLanguageServerBinary(): string | null {
   return null;
 }
 
+function readVersionFromSidecar(filePath: string): string | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && /^\d+\.\d+\.\d+/.test(parsed.version.trim())) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // ignore malformed sidecar metadata
+  }
+  return null;
+}
+
 export function detectAntigravityAppVersion(lsBinaryPath?: string): string {
   if (process.platform === "darwin") {
     const plistPath = lsBinaryPath
@@ -103,7 +116,12 @@ export function detectAntigravityAppVersion(lsBinaryPath?: string): string {
       }
     }
   }
-  return rotatorEnv("ANTIGRAVITY_VERSION") || "2.43.1";
+  const envOverride = rotatorEnv("ANTIGRAVITY_VERSION");
+  if (envOverride) return envOverride;
+  const sidecarPath = lsBinaryPath
+    ? join(lsBinaryPath, "..", "..", "..", "version.json")
+    : join(homedir(), ".local", "share", "antigravity", "version.json");
+  return readVersionFromSidecar(sidecarPath) || "2.43.1";
 }
 
 export function buildBaseLsArgs(opts: {
@@ -138,12 +156,29 @@ export function buildBaseLsArgs(opts: {
   ];
 }
 
+export interface BinaryFingerprint {
+  ino: number;
+  mtimeMs: number;
+  size: number;
+}
+
+function readBinaryFingerprint(binaryPath: string): BinaryFingerprint | null {
+  try {
+    const st = statSync(binaryPath);
+    return { ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return null;
+  }
+}
+
 export interface ManagedLsHandle extends LsConnectionHandle {
   accountId: string;
   port: number;
   pid: number | undefined;
   geminiDir: string | null;
   mode: AgyAuthMode;
+  binaryPath?: string;
+  binaryFingerprint?: BinaryFingerprint | null;
   lastUsedAt: number;
   inFlight: number;
   consecutiveTimeouts?: number;
@@ -202,6 +237,7 @@ export async function spawnLanguageServerProcess(opts: {
 }): Promise<ManagedLsHandle> {
   const csrfToken = randomUUID();
   const ideVersion = opts.ideVersion ?? detectAntigravityAppVersion(opts.binaryPath);
+  const binaryFingerprint = readBinaryFingerprint(opts.binaryPath);
   const args = buildBaseLsArgs({
     ideVersion,
     httpsServerPort: 0,
@@ -353,6 +389,8 @@ export async function spawnLanguageServerProcess(opts: {
     pid: child.pid,
     geminiDir: opts.geminiDir ?? null,
     mode: opts.forceFileStorage ? "file" : "keychain",
+    binaryPath: opts.binaryPath,
+    binaryFingerprint,
     lastUsedAt: Date.now(),
     inFlight: 0,
     consecutiveTimeouts: 0,
@@ -572,15 +610,37 @@ export class AgyLanguageServerManager {
     }
   }
 
+  private isWorkerBinaryStale(handle: ManagedLsHandle): boolean {
+    if (!handle.binaryPath || !handle.binaryFingerprint) return false;
+    const current = readBinaryFingerprint(handle.binaryPath);
+    if (!current) return false;
+    return (
+      current.ino !== handle.binaryFingerprint.ino ||
+      current.mtimeMs !== handle.binaryFingerprint.mtimeMs ||
+      current.size !== handle.binaryFingerprint.size
+    );
+  }
+
   private async getOrSpawnIsolatedWorker(
     entry: AgyVaultAccountData,
   ): Promise<ManagedLsHandle> {
     const existing = this.workers.get(entry.sub);
-    if (existing && !existing.exited) {
-      existing.lastUsedAt = Date.now();
-      return existing;
-    }
-    if (existing) {
+    if (existing && !existing.exited && !existing.retired) {
+      if (this.isWorkerBinaryStale(existing)) {
+        this.workers.delete(entry.sub);
+        existing.retired = true;
+        lsLogger.log(
+          "info",
+          `Retiring language_server worker pid=${existing.pid ?? "unknown"} for ${entry.email ?? entry.sub} after binary update`,
+        );
+        if (existing.inFlight === 0) {
+          void existing.kill().catch(() => undefined);
+        }
+      } else {
+        existing.lastUsedAt = Date.now();
+        return existing;
+      }
+    } else if (existing) {
       this.workers.delete(entry.sub);
     }
 

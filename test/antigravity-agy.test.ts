@@ -2,7 +2,7 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import * as http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,6 +44,7 @@ import {
   LS_CLOUD_CODE_ENDPOINT,
   PORT_PATTERN,
   buildBaseLsArgs,
+  detectAntigravityAppVersion,
   getAgyLanguageServerManager,
   spawnLanguageServerProcess,
   type ManagedLsHandle,
@@ -563,6 +564,80 @@ describe("antigravity-agy provider", () => {
         }
       } finally {
         await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("reads version.json sidecar in detectAntigravityAppVersion and retires stale workers when binary changes", async () => {
+      const root = await mkdtemp(join(tmpdir(), "agy-ls-autoupdate-"));
+      const prevEnv = process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION;
+      const prevBin = process.env.TUXEVIL_ROTATOR_AGY_LS_BIN;
+      delete process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION;
+      try {
+        const binDir = join(root, "resources", "bin");
+        await mkdir(binDir, { recursive: true });
+        const scriptPath = join(binDir, "language_server");
+        await writeFile(
+          join(root, "version.json"),
+          JSON.stringify({ version: "2.44.0", hubBuild: "2.44.0-999999", buildCl: "1059999999" }),
+          "utf8",
+        );
+        const makeMockLs = (port: number) =>
+          [
+            `#!${process.execPath}`,
+            `console.log("Language server listening on random port at ${port} for HTTP");`,
+            `const keepAlive = setInterval(() => {}, 1000);`,
+            `process.on("SIGTERM", () => { clearInterval(keepAlive); process.exit(0); });`,
+          ].join("\n");
+
+        await writeFile(scriptPath, makeMockLs(46101), "utf8");
+        await chmod(scriptPath, 0o755);
+
+        assert.equal(detectAntigravityAppVersion(scriptPath), "2.44.0");
+        process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION = "2.99.0";
+        assert.equal(detectAntigravityAppVersion(scriptPath), "2.99.0");
+        delete process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION;
+
+        process.env.TUXEVIL_ROTATOR_AGY_LS_BIN = scriptPath;
+        const vault = new AgyAccountVault({ dataDir: join(root, "vault") });
+        const manager = new AgyLanguageServerManager(vault);
+        await vault.importFromCcSwitchObject({
+          accounts: {
+            "sub-autoupdate-1": {
+              sub: "sub-autoupdate-1",
+              email: "auto@agy.test",
+              credential: {
+                token: {
+                  access_token: "tok",
+                  refresh_token: "ref",
+                  token_type: "Bearer",
+                  expiry: "2099-01-01T00:00:00Z",
+                },
+              },
+            },
+          },
+        });
+        const account = { email: "auto@agy.test", credentials: [{ provider: "antigravity-agy", providerAccountId: "sub-autoupdate-1" }] };
+        try {
+          const firstPort = await manager.withHandle(account, async (h) => h.port);
+          assert.equal(firstPort, 46101);
+
+          // Atomically swap binary (simulating `install-agy-binaries.sh --update`)
+          const tmpPath = `${scriptPath}.tmp`;
+          await writeFile(tmpPath, makeMockLs(46102), "utf8");
+          await chmod(tmpPath, 0o755);
+          await rename(tmpPath, scriptPath);
+
+          const secondPort = await manager.withHandle(account, async (h) => h.port);
+          assert.equal(secondPort, 46102);
+        } finally {
+          await manager.shutdownAll();
+        }
+      } finally {
+        if (prevEnv === undefined) delete process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION;
+        else process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION = prevEnv;
+        if (prevBin === undefined) delete process.env.TUXEVIL_ROTATOR_AGY_LS_BIN;
+        else process.env.TUXEVIL_ROTATOR_AGY_LS_BIN = prevBin;
+        await rm(root, { recursive: true, force: true });
       }
     });
 
