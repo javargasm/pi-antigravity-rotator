@@ -203,7 +203,12 @@ function buildLsChildEnv(opts: {
   delete env.AGY_LLM_GATEWAY_MODELS;
   delete env.AGY_LLM_GATEWAY_EXTRA_MODELS;
   delete env.AGY_LLM_GATEWAY_CA_CERT;
+  delete env.AGY_LLM_GATEWAY_CLIENT_CERT;
+  delete env.AGY_LLM_GATEWAY_CLIENT_KEY;
   delete env.AGY_LLM_GATEWAY_PROXY_URL;
+  delete env.AGY_LLM_GATEWAY_TIER_FLASH;
+  delete env.AGY_LLM_GATEWAY_TIER_FLASH_LITE;
+  delete env.AGY_LLM_GATEWAY_TIER_PRO;
   delete env.AGY_BROWSER_ACTIVE_PORT_FILE;
   delete env.AGY_BROWSER_WS_URL;
 
@@ -757,10 +762,20 @@ export class AgyLanguageServerManager {
       if (
         this.keychainHandle &&
         !this.keychainHandle.exited &&
-        this.keychainHandle.accountId !== entry.sub
+        (this.keychainHandle.accountId !== entry.sub ||
+          this.keychainHandle.retired ||
+          this.isWorkerBinaryStale(this.keychainHandle))
       ) {
-        await this.keychainHandle.kill().catch(() => undefined);
+        const stale = this.keychainHandle;
         this.keychainHandle = null;
+        if (this.isWorkerBinaryStale(stale)) {
+          stale.retired = true;
+          lsLogger.log(
+            "info",
+            `Retiring keychain language_server worker pid=${stale.pid ?? "unknown"} after binary update`,
+          );
+        }
+        await stale.kill().catch(() => undefined);
       }
 
       if (!this.keychainHandle || this.keychainHandle.exited) {
