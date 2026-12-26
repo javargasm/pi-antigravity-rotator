@@ -400,6 +400,25 @@ describe("classifyUpstreamResponse", () => {
 		}
 	});
 
+	it("AGY 429 requires a timed Resets in message even when retry hints exist", async () => {
+		for (const [message, resetMs] of [
+			["Resource has been exhausted (e.g. check quota).", null],
+			["Individual quota reached.", null],
+			["Please retry in 8s. Resets in soon.", null],
+			["Individual quota reached. Resets in 2h59m.", 10_740_000],
+		] as const) {
+			const action = await classifyUpstreamResponse(
+				Response.json({ error: { message, status: "RESOURCE_EXHAUSTED", details: [{ retryDelay: "9s" }] } },
+					{ status: 429, headers: { "Retry-After": "10" } }),
+				"mock", fakeAccount, "gemini-helium-xhigh", AGY_QUOTA_POOL_GEMINI, ANTIGRAVITY_AGY_PROVIDER_ID,
+			);
+			assert.equal(action.kind, "rate-limited");
+			assert.equal(action.providerResourceExhausted, resetMs !== null);
+			assert.equal(action.transientRateLimit, resetMs === null);
+			assert.equal(action.cooldownMs, resetMs ?? 60_000);
+		}
+	});
+
 	it("uses the 30 minute Antigravity fallback without a parseable reset", async () => {
 		const action = await classifyUpstreamResponse(
 			response(429, `{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}`),
@@ -1820,7 +1839,7 @@ describe("compat post-header stream retry (Fix #1)", () => {
 		const rotator = {
 			getConfig: () => ({
 				routingPolicy: "sticky-quota",
-				maxRetries: options?.maxRetries ?? 1,
+				streamRecoveryMaxRetries: options?.maxRetries ?? 1,
 				sseKeepaliveIntervalMs: options?.sseKeepaliveIntervalMs ?? 0,
 				providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
 				accounts: accounts.map((a) => a.config),
@@ -1900,6 +1919,34 @@ describe("compat post-header stream retry (Fix #1)", () => {
 	afterEach(() => {
 		stopVersionChecker();
 		stopNotificationPoller();
+	});
+
+	it("returns Retry-After on an untimed AGY 429 without exhausting or switching accounts", async (t) => {
+		const accounts = [createAgyAccount("a@agy.test"), createAgyAccount("b@agy.test")];
+		const { rotator, exhaustedCalls, rotateToNextCalls } = createAgyStreamRotator(accounts, { maxRetries: 0 });
+		t.mock.method(antigravityAgyAdapter, "ensureValidToken", async () => {});
+		const forward = t.mock.method(antigravityAgyAdapter, "forwardRequest", async () => ({
+			endpoint: "mock",
+			response: Response.json({ error: { status: "RESOURCE_EXHAUSTED" } }, { status: 429 }),
+		}));
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		try {
+			const res = await fetch(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}/v1/chat/completions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ model: "gemini-4-hydrogen-xhigh", messages: [{ role: "user", content: "ping" }] }),
+			});
+			assert.equal(res.status, 429);
+			assert.equal(res.headers.get("retry-after"), "60");
+			assert.doesNotMatch(await res.text(), /all accounts cooling down/i);
+			assert.equal(forward.mock.callCount(), 1);
+			assert.deepEqual(exhaustedCalls, []);
+			assert.deepEqual(rotateToNextCalls, []);
+		} finally {
+			proxy.closeAllConnections?.();
+			await closeServer(proxy);
+		}
 	});
 
 	it("rotates onto replacement account on the same HTTP 200 SSE stream after post-header deferred AGY 429 before model output", async () => {

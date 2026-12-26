@@ -477,6 +477,11 @@ export function compactSessionResponse(
   };
 }
 
+function rateLimitMessage(seconds: number, sameAccountOnly = false): string {
+  const reason = sameAccountOnly ? "Provider temporarily rate limited this request." : "Rate limit exceeded. All accounts cooling down.";
+  return `${reason} Please wait ${seconds} seconds before retrying.`;
+}
+
 export function extractRetryAfterSeconds(errorText?: string): number | null {
   if (!errorText) return null;
   const match = errorText.match(/retryAfterMs=(\d+)/i);
@@ -2625,6 +2630,7 @@ async function completeViaRotator(
   errorText?: string;
   streamed: boolean;
   context?: RotationAttemptContext;
+  retrySameAccountOnly?: boolean;
   isDeduplicated?: boolean;
   compressionStats?: CompressionStats | null;
 }> {
@@ -2822,6 +2828,7 @@ async function completeViaRotator(
     return {
       completion: { text: "", inputTokens: 0, outputTokens: 0 },
       status: outcome.status,
+      retrySameAccountOnly: outcome.retrySameAccountOnly,
       errorText: outcome.retryAfterMs
         ? `${outcome.errorText}; retryAfterMs=${outcome.retryAfterMs}`
         : outcome.errorText,
@@ -3346,7 +3353,7 @@ export async function handleGeminiGenerateContent(
     const retrySec = extractRetryAfterSeconds(result.errorText);
     const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
     const message = retrySec
-      ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+      ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
       : (result.errorText || "Upstream error");
     return writeJson(res, result.status, {
       error: {
@@ -3603,7 +3610,7 @@ export async function handleOpenAIImagesGenerations(
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec
-        ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+        ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
         : result.errorText || "Upstream error";
       return writeOpenAIImageError(res, result.status, message, {
         type: result.status === 429 ? "rate_limit_error" : "server_error",
@@ -3932,7 +3939,7 @@ async function handleChatCompletions(
       conversation: { model: routedRequest.model, messages: validation.value.messages, tools: validation.value.tools },
     },
   );
-  if (autoRequested && await recoverAutoChatCandidate(
+  if (autoRequested && !result.retrySameAccountOnly && await recoverAutoChatCandidate(
     req,
     res,
     rotator,
@@ -3954,7 +3961,7 @@ async function handleChatCompletions(
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec
-        ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+        ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
         : (result.errorText || "Upstream error");
       return writeJson(res, result.status, {
         error: {
@@ -4484,7 +4491,7 @@ export async function handleAnthropicMessages(
       const retrySec = extractRetryAfterSeconds(result.errorText);
       const headers: Record<string, string> = retrySec ? { "Retry-After": String(retrySec) } : {};
       const message = retrySec
-        ? `Rate limit exceeded. All accounts cooling down. Please wait ${retrySec} seconds before retrying.`
+        ? rateLimitMessage(retrySec, result.retrySameAccountOnly)
         : (result.errorText || "Upstream error");
       return writeJson(res, result.status, {
         type: "error",
