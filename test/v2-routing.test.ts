@@ -2012,6 +2012,7 @@ describe("v2 routing and status", () => {
   });
 
   for (const { scenario, switchMs, replies, expected, status } of [
+    { scenario: "pool key", switchMs: 60_000, replies: ["bare", "ok"], expected: [0, 0], status: 200 },
     { scenario: "retry", switchMs: 0, replies: ["bare", "ok"], expected: [0, 0], status: 200 },
     { scenario: "deferred", switchMs: 60_000, replies: ["deferred", "ok"], expected: [0, 0], status: 200 },
     { scenario: "persistent", switchMs: 60_000, replies: ["bare", "bare", "bare"], expected: [0, 0, 0], status: 429 },
@@ -2023,8 +2024,8 @@ describe("v2 routing and status", () => {
     it(`AGY 429 switches accounts only with a timed reset: ${scenario}`, async (t) => {
       const { agyModelCatalog } = await import("../src/providers/antigravity-agy/catalog.js");
       const providerId = "antigravity-agy";
-      const model = "gemini-helium-xhigh";
       const pool = "agy:gemini";
+      const model = scenario === "pool key" ? pool : "gemini-helium-xhigh";
       const config = makeConfig();
       config.routingPolicy = "sticky-quota";
       config.accountSwitchCooldownMs = switchMs;
@@ -2037,9 +2038,9 @@ describe("v2 routing and status", () => {
       rotator.stopQuotaPolling();
       rotator.modelState.clear();
       rotator.saveState = async () => {};
-      const entry = { id: model, modelEnum: model, displayName: model, contextWindow: 1_000_000, quotaPool: pool };
+      const entry = { id: "gemini-helium-xhigh", modelEnum: "gemini-helium-xhigh", displayName: "gemini-helium-xhigh", contextWindow: 1_000_000, quotaPool: pool };
       agyModelCatalog.updateModels([entry]);
-      rotator.setAgyModels([model]);
+      rotator.setAgyModels([entry.id]);
       const [first, backup] = rotator.accounts;
       for (const account of rotator.accounts) {
         agyModelCatalog.setAccountModels(getAccountIdentity(account), [entry]);

@@ -686,6 +686,91 @@ describe("effort-based routing endpoint e2e", () => {
 		stopNotificationPoller();
 	});
 
+	for (const scenario of ["no retries", "deferred", "partial output"]) {
+		it(`handles an untimed AGY 429 on the same account: ${scenario}`, async (t) => {
+			const model = "gemini-helium-xhigh";
+			const account = createAccount();
+			account.config.provider = ANTIGRAVITY_AGY_PROVIDER_ID;
+			account.config.credentials = [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, refreshToken: "test" }];
+			const rotator = createE2eRotator(account, { requestLogs: [], latencies: [], tokenUsage: [] });
+			Object.assign(rotator, {
+				getConfig: () => ({
+					accounts: [account.config], providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+					streamRecoveryMaxRetries: scenario === "no retries" ? 0 : 1,
+				}),
+				getAgyModels: () => [model],
+				hasActiveProvider: (id: string) => id === ANTIGRAVITY_AGY_PROVIDER_ID,
+				resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+				getConversationLink: () => null,
+			});
+			const rotate = t.mock.method(rotator, "rotateToNext");
+			const exhaust = t.mock.method(rotator, "markExhausted");
+			t.mock.method(antigravityAgyAdapter, "ensureValidToken", async () => {});
+			const attempts: string[] = [];
+			let rejectStream!: () => void;
+			const frame = 'data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]}}]}}\n\n';
+			t.mock.method(antigravityAgyAdapter, "forwardRequest", async (acc: AccountRuntime) => {
+				attempts.push(acc.config.email);
+				if (scenario === "no retries") {
+					return { endpoint: "mock", response: Response.json({ error: { status: "RESOURCE_EXHAUSTED" } }, { status: 429 }) };
+				}
+				if (attempts.length > 1) return { endpoint: "mock", response: new Response(frame) };
+				const stream = new ReadableStream({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode(scenario === "partial output" ? frame : ": keepalive\n\n"));
+						rejectStream = () => controller.error(new AgyRpcError("resource_exhausted", "Resource has been exhausted"));
+					},
+				});
+				return { endpoint: "mock", response: new Response(stream) };
+			});
+			const proxy = startProxy(rotator, 0, "127.0.0.1");
+			await once(proxy, "listening");
+			try {
+				const res = await fetch(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}/v1/chat/completions`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ model, stream: scenario !== "no retries", messages: [{ role: "user", content: "ping" }] }),
+					signal: AbortSignal.timeout(5000),
+				});
+				if (scenario === "no retries") {
+					assert.equal(res.status, 429);
+					assert.equal(res.headers.get("retry-after"), "60");
+					assert.doesNotMatch(await res.text(), /all accounts cooling down/i);
+				} else {
+					assert.equal(res.status, 200);
+					const reader = res.body!.getReader();
+					const decoder = new TextDecoder();
+					let body = "";
+					while (!body.includes(scenario === "partial output" ? "answer" : '"role":"assistant"')) {
+						const { value, done } = await reader.read();
+						assert.equal(done, false);
+						body += decoder.decode(value, { stream: true });
+					}
+					// Keep the HTTP server's own timers on the real clock.
+					const schedule = globalThis.setTimeout;
+					t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number, ...args: unknown[]) =>
+						schedule(fn, ms === 60_000 ? 1 : ms, ...args));
+					rejectStream();
+					while (true) {
+						const { value, done } = await reader.read();
+						if (done) break;
+						body += decoder.decode(value, { stream: true });
+					}
+					assert.equal(body.split('"role":"assistant"').length - 1, 1);
+					assert.equal(body.split('"answer"').length - 1, 1);
+					assert.equal(body.includes('"server_error"'), scenario === "partial output");
+					assert.equal(body.split("data: [DONE]").length - 1, 1);
+				}
+				assert.deepEqual(attempts, Array(scenario === "deferred" ? 2 : 1).fill(account.config.email));
+				assert.equal(rotate.mock.callCount(), 0);
+				assert.equal(exhaust.mock.callCount(), 0);
+			} finally {
+				proxy.closeAllConnections?.();
+				await closeServer(proxy);
+			}
+		});
+	}
+
 	it("warns for live Ollama collisions without changing provider precedence", () => {
 		const collisions = [
 			{

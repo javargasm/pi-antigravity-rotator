@@ -4613,7 +4613,7 @@ export class AccountRotator {
   }
 
   private evaluateModelAccess(account: AccountConfig, providerId: string, model: string) {
-    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID) {
+    if (providerId === ANTIGRAVITY_AGY_PROVIDER_ID && !model.trim().toLowerCase().startsWith("agy:")) {
       const accountId = getAccountIdentity(account);
       if (agyModelCatalog.accountHasModel(accountId, model) === false) {
         return {
