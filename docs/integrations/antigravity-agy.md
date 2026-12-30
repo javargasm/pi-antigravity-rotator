@@ -184,7 +184,7 @@ In `keychain` mode (`TUXEVIL_ROTATOR_AGY_AUTH_MODE=keychain`):
 | `TUXEVIL_ROTATOR_AGY_AUTH_MODE` / `ANTIGRAVITY_AGY_AUTH_MODE` | `file` | `file` for concurrent per-account isolated `HOME` workers; `keychain` for serialized OS keychain switching |
 | `TUXEVIL_ROTATOR_AGY_LS_BIN` / `ANTIGRAVITY_AGY_LS_BIN` | auto-detected | Explicit path to the `language_server` executable |
 | `TUXEVIL_ROTATOR_AGY_CLI_BIN` / `ANTIGRAVITY_AGY_CLI_BIN` | auto-detected / `PATH` | Explicit path to the `agy` CLI executable |
-| `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | macOS `Info.plist`, `version.json`, or `2.43.1` | IDE version reported to `language_server --override_ide_version` |
+| `TUXEVIL_ROTATOR_ANTIGRAVITY_VERSION` | macOS `Info.plist` or `2.43.1` | IDE version reported to `language_server --override_ide_version` |
 | `TUXEVIL_ROTATOR_AGY_AUTO_INSTALL` / `ANTIGRAVITY_AGY_AUTO_INSTALL` / `AGY_AUTO_INSTALL` | `true` | Enabled by default; set to `false` / `0` to disable automatic on-demand installation of missing `language_server`/`agy` binaries |
 | `TUXEVIL_ROTATOR_AGY_INFERENCE_TIMEOUT_MS` | `240000` | Inference timeout in milliseconds for `GetModelResponse` and `StreamModelResponse` RPCs (`>= 1000`) |
 | `ANTIGRAVITY_AGY_MAX_WORKERS` | `4` | Maximum concurrent isolated `language_server` worker processes in `file` mode |
