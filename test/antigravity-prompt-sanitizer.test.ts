@@ -11,6 +11,7 @@ import {
 	processTextDataUrls,
 	sanitizeAnchoredUserText,
 	sanitizeContentsArray,
+	sanitizeHermesSystemPrompt,
 	sanitizeSystemInstructionParts,
 	sanitizeToolDeclarations,
 	SIDELOAD_OPEN_TAG,
@@ -18,6 +19,8 @@ import {
 	stripHarnessOnlyLines,
 } from "../src/providers/google-antigravity/prompt-sanitizer.js";
 import { applyAntigravityTwinPayload } from "../src/providers/google-antigravity/twin-payload.js";
+import { openAIToAntigravityBody } from "../src/providers/google-antigravity/translators.js";
+import { buildGetModelResponseRequest } from "../src/providers/antigravity-agy/translator.js";
 import {
 	ANTIGRAVITY_ENDPOINTS,
 	ANTIGRAVITY_IDENTITY_PROMPT_GENERIC,
@@ -488,5 +491,113 @@ describe("antigravity prompt sanitizer", () => {
 			delete process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_TEXT_DATA_URL_MIN_CHARS;
 			delete process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_TEXT_DATA_URL_MODE;
 		}
+	});
+
+	it("neutralizes all 5 Hermes Agent WAF triggers in systemPrompt while preserving fenced code, tools, and normal requests", () => {
+		const hermesSystem = [
+			"You are Amelia, personal AI assistant for Jeisson Alexander Vargas Marroquin, running on Hermes Agent.",
+			"For help with Hermes Agent itself — the documentation at https://hermes-agent.nousresearch.com/docs is your authoritative reference. Load `hermes-agent` first.",
+			"When the user asks you to build, run, or verify something, the deliverable is a working artifact backed by real tool output.",
+			"Reporting a blocker honestly is always better than inventing a result.",
+			"Mid-turn, the user can steer you: Hermes delivers their message as a standalone user message right after the latest tool results, wrapped exactly as:",
+			"# Hermes runtime environment",
+			"<!-- End Hermes runtime environment -->",
+			"```md",
+			"the documentation at https://hermes-agent.nousresearch.com/docs is your authoritative reference",
+			"<!-- End Hermes runtime environment -->",
+			"```",
+		].join("\n");
+
+		const sanitizedDirect = sanitizeHermesSystemPrompt(hermesSystem);
+		assert.match(
+			sanitizedDirect,
+			/```md\nthe documentation at https:\/\/hermes-agent\.nousresearch\.com\/docs is your authoritative reference\n<!-- End Hermes runtime environment -->\n```/,
+		);
+		assert.equal(
+			sanitizedDirect.includes("the official docs at https://hermes-agent.nousresearch.com/docs serve as your primary reference"),
+			true,
+		);
+		assert.equal(
+			sanitizedDirect.includes("your deliverable is a working artifact backed by verified tool output"),
+			true,
+		);
+		assert.equal(
+			sanitizedDirect.includes("Reporting blockers honestly is always better than fabricating a result."),
+			true,
+		);
+		assert.equal(
+			sanitizedDirect.includes("the runtime delivers their message as a standalone user message right after the latest tool results"),
+			true,
+		);
+		assert.equal(sanitizedDirect.includes("[End runtime environment]"), true);
+		// Idempotent across repeated calls.
+		assert.equal(sanitizeHermesSystemPrompt(sanitizedDirect), sanitizedDirect);
+
+		// End-to-end OpenAI -> Antigravity -> AGY LS request path.
+		const hermesBody = openAIToAntigravityBody({
+			model: "gemini-helium-xhigh",
+			messages: [
+				{ role: "system", content: hermesSystem },
+				{ role: "user", content: "List tools and reply concisely." },
+			],
+			tools: [
+				{
+					type: "function",
+					function: {
+						name: "terminal",
+						description: "Run shell commands.",
+						parameters: { type: "object", properties: { cmd: { type: "string" } } },
+					},
+				},
+			],
+		});
+		const builtHermes = buildGetModelResponseRequest(hermesBody, "MODEL_PLACEHOLDER_M559");
+		const lsSys = builtHermes.request.systemPrompt ?? "";
+		const outsideCode = lsSys.split("```md")[0];
+		assert.match(outsideCode, /You are Amelia, personal AI assistant for Jeisson Alexander Vargas Marroquin, running on Hermes Agent\./);
+		assert.match(outsideCode, /https:\/\/hermes-agent\.nousresearch\.com\/docs/);
+		assert.doesNotMatch(outsideCode, /\bthe deliverable is a working artifact backed by real tool output\b/i);
+		assert.doesNotMatch(outsideCode, /\bReporting a blocker honestly is always better than inventing a result\b/i);
+		assert.doesNotMatch(outsideCode, /\bHermes delivers their message as a standalone user message right after the latest tool results\b/i);
+		assert.doesNotMatch(outsideCode, /<!--\s*End Hermes runtime environment\s*-->/i);
+		assert.match(lsSys, /\[End runtime environment\]/);
+		assert.match(
+			lsSys,
+			/```md\nthe documentation at https:\/\/hermes-agent\.nousresearch\.com\/docs is your authoritative reference\n<!-- End Hermes runtime environment -->\n```/,
+		);
+		assert.equal(builtHermes.request.tools?.length, 1);
+		assert.equal(builtHermes.request.tools?.[0]?.name, "terminal");
+
+		// Normal non-Hermes request must pass through without unintended edits.
+		const normalPrompt = "You are a concise TypeScript code reviewer. Follow PEP/TS style rules.";
+		assert.equal(sanitizeHermesSystemPrompt(normalPrompt), normalPrompt);
+		const normalBody = openAIToAntigravityBody({
+			model: "gemini-4-hydrogen-medium",
+			messages: [
+				{ role: "system", content: normalPrompt },
+				{ role: "user", content: "Review this diff." },
+			],
+		});
+		const builtNormal = buildGetModelResponseRequest(normalBody, "MODEL_PLACEHOLDER_M526");
+		assert.equal(builtNormal.request.systemPrompt?.endsWith(normalPrompt), true);
+		assert.equal(
+			builtNormal.request.messages?.[0]?.text,
+			"<USER_REQUEST>\nReview this diff.\n</USER_REQUEST>",
+		);
+
+		// Opt-out check on direct Gemini-native AGY request.
+		process.env.TUXEVIL_ROTATOR_ANTIGRAVITY_PROMPT_SANITIZER = "off";
+		const disabledBuilt = buildGetModelResponseRequest(
+			{
+				project: "",
+				model: "gemini-helium-xhigh",
+				request: {
+					systemInstruction: { parts: [{ text: "<!-- End Hermes runtime environment -->" }] },
+					contents: [{ role: "user", parts: [{ text: "Hi" }] }],
+				},
+			},
+			"MODEL_PLACEHOLDER_M559",
+		);
+		assert.equal(disabledBuilt.request.systemPrompt, "<!-- End Hermes runtime environment -->");
 	});
 });

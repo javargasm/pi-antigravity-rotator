@@ -2015,7 +2015,7 @@ describe("v2 routing and status", () => {
     { scenario: "pool key", switchMs: 60_000, replies: ["bare", "ok"], expected: [0, 0], status: 200 },
     { scenario: "retry", switchMs: 0, replies: ["bare", "ok"], expected: [0, 0], status: 200 },
     { scenario: "deferred", switchMs: 60_000, replies: ["deferred", "ok"], expected: [0, 0], status: 200 },
-    { scenario: "persistent", switchMs: 60_000, replies: ["bare", "bare", "bare"], expected: [0, 0, 0], status: 429 },
+    { scenario: "persistent", switchMs: 60_000, replies: ["bare", "bare", "bare"], expected: [0, 0], status: 429 },
     { scenario: "abort", switchMs: 0, replies: ["bare"], expected: [0], status: 499 },
     { scenario: "disabled", switchMs: 0, replies: ["bare"], expected: [0], status: 503 },
     { scenario: "reset", switchMs: 60_000, replies: ["reset", "ok"], expected: [0, 1], status: 200 },
@@ -2097,10 +2097,6 @@ describe("v2 routing and status", () => {
         assert.deepEqual(attempts, [first.config.email]);
         t.mock.timers.tick(1);
         await flush();
-        if (scenario === "persistent") {
-          assert.deepEqual(attempts, [first.config.email, first.config.email]);
-          t.mock.timers.tick(60_000);
-        }
         const outcome = await pending;
         assert.deepEqual(attempts, expected.map((idx) => rotator.accounts[idx].config.email));
         assert.equal(outcome.ok ? 200 : outcome.status, status);

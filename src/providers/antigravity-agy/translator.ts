@@ -4,6 +4,12 @@
 
 import { logger } from "../../logger.js";
 import type { RequestBody } from "../../proxy.js";
+import {
+  cleanWafText,
+  isPromptSanitizerEnabled,
+  sanitizeHermesSystemPrompt,
+} from "../google-antigravity/prompt-sanitizer.js";
+import { sanitizeAntigravitySystemInstruction } from "../google-antigravity/twin-payload.js";
 import { toWellFormedString } from "./ls-client.js";
 import type {
   LsGetModelResponseMedia,
@@ -611,11 +617,17 @@ export function buildGetModelResponseRequest(
   modelEnum: string | number,
 ): { request: LsGetModelResponseRequest; canStream: boolean } {
   const inner = isRecord(body.request) ? body.request : {};
-  const systemPrompt = isRecord(inner.systemInstruction)
+  const rawSystemPrompt = isRecord(inner.systemInstruction)
     ? extractTextParts(inner.systemInstruction.parts)
     : typeof inner.systemInstruction === "string"
       ? inner.systemInstruction
       : "";
+  const systemPrompt =
+    rawSystemPrompt && isPromptSanitizerEnabled()
+      ? sanitizeAntigravitySystemInstruction(
+          sanitizeHermesSystemPrompt(cleanWafText(rawSystemPrompt)),
+        )
+      : rawSystemPrompt;
 
   const messages = translateContents(inner.contents);
   const tools = translateTools(inner.tools);

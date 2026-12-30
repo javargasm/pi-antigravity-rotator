@@ -186,6 +186,39 @@ const RE_DSH_BROWSER_CONTEXT =
   /\bthe\s+browser\s+provides\s+no\s+implicit\s+dom,\s*route,?\s+or\s+screenshot\s+context\b/gi;
 const RE_PI_CODEMODE = /\b(codem)o(de)\b/gi;
 
+const HERMES_SYSTEM_FAST_MARKERS = [
+  "hermes-agent.nousresearch.com",
+  "backed by real tool output",
+  "better than inventing a result",
+  "standalone user message right after the latest tool results",
+  "end hermes runtime environment",
+];
+
+// Google's Cloud Code gateway rejects these exact Hermes Agent stock systemPrompt
+// phrases with a bare untimed HTTP 429 RESOURCE_EXHAUSTED (~120-600ms).
+const RE_HERMES_SYSTEM_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [
+    /\bthe\s+documentation\s+at\s+https:\/\/hermes-agent\.nousresearch\.com\/docs\s+is\s+your\s+authoritative\s+reference\b/gi,
+    "the official docs at https://hermes-agent.nousresearch.com/docs serve as your primary reference",
+  ],
+  [
+    /\bthe\s+deliverable\s+is\s+a\s+working\s+artifact\s+backed\s+by\s+real\s+tool\s+output\b/gi,
+    "your deliverable is a working artifact backed by verified tool output",
+  ],
+  [
+    /\bReporting\s+a\s+blocker\s+honestly\s+is\s+always\s+better\s+than\s+inventing\s+a\s+result\b/gi,
+    "Reporting blockers honestly is always better than fabricating a result",
+  ],
+  [
+    /\bHermes\s+delivers\s+their\s+message\s+as\s+a\s+standalone\s+user\s+message\s+right\s+after\s+the\s+latest\s+tool\s+results\b/gi,
+    "the runtime delivers their message as a standalone user message right after the latest tool results",
+  ],
+  [
+    /<!--\s*End\s+Hermes\s+runtime\s+environment\s*-->/gi,
+    "[End runtime environment]",
+  ],
+];
+
 const RE_STRUCTURED_IDENTITY =
   /(^[ \t]*[-*•]?[ \t]*(?:identity|role|name|agent)\s*:[ \t]*)([^\r\n]*(?:\b(?:created|built|made|developed|designed|trained|powered|maintained|published|released|provided|authored|written)\s+(?:by|on|upon|at|for)\b|\bby\s+[a-z0-9_-]+|\bbased\s+on\b|\brunning\s+(?:inside|in|within|on)\b|\bintegrated\s+(?:into|in)\b|\b(?:jeikcode|opencode|openclaw|claude(?:\s+code|\s+agent)?|cursor|cascade|codeium|cline|roo\s+code|aider|kilocode|hermes|codex|devin|dsh)\b|\b[\w'-]+(?:code|studio|claw)\b)[^\r\n]*)/gim;
 
@@ -620,13 +653,38 @@ export function normalizeSystemIdentityText(
   return restoreCode(pass2, placeholders, markerPrefix);
 }
 
+/**
+ * Neutralizes Hermes Agent stock systemPrompt phrases that trigger bare 429
+ * RESOURCE_EXHAUSTED rejections on Google's Cloud Code gateway while preserving
+ * operational instructions, formatting, and fenced code blocks.
+ */
+export function sanitizeHermesSystemPrompt(text: string): string {
+  const lower = text.toLowerCase();
+  if (!HERMES_SYSTEM_FAST_MARKERS.some((marker) => lower.includes(marker))) {
+    return text;
+  }
+  const { protectedText, placeholders, markerPrefix } = protectCode(
+    text,
+    RE_FENCED_CODE_BLOCKS,
+  );
+  let current = protectedText;
+  for (const [pattern, replacement] of RE_HERMES_SYSTEM_PATTERNS) {
+    current = current.replace(pattern, replacement);
+  }
+  return current === protectedText
+    ? text
+    : restoreCode(current, placeholders, markerPrefix);
+}
+
 function sanitizeSystemTrackText(
   text: string,
   targetIdentity: string,
   codemodeState: { remainingChars: number },
   normalizeIdentity: boolean,
 ): string {
-  const cleaned = stripHarnessOnlyLines(cleanWafText(text, codemodeState));
+  const cleaned = sanitizeHermesSystemPrompt(
+    stripHarnessOnlyLines(cleanWafText(text, codemodeState)),
+  );
   return normalizeIdentity
     ? normalizeSystemIdentityText(cleaned, targetIdentity)
     : cleaned;

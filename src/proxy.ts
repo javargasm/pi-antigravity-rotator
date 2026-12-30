@@ -293,6 +293,10 @@ const GENERIC_UPSTREAM_ERROR = "Upstream request failed";
 const DEFAULT_STREAM_RECOVERY_MAX_RETRIES = 3;
 const MAX_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes max cooldown
 const LARGE_CONTEXT_WARN_BYTES = 1 * 1024 * 1024;
+// Cap same-account retries on bare untimed AGY 429s so a deterministic rejection
+// never loops 60s * streamRecoveryMaxRetries past downstream 110s proxy timeouts.
+const MAX_AGY_TRANSIENT_429_RETRIES = 1;
+const MAX_AGY_TRANSIENT_429_BUDGET_MS = 90_000;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
@@ -722,6 +726,8 @@ type UpstreamActionHandlerOptions = {
   logRequestEnd: (status: string | number, extra?: string) => void;
   rotateAndRelease: () => Promise<AccountRuntime | null>;
   canRetry: boolean;
+  canRetryTransientRateLimit?: boolean;
+  transientElapsedMs?: number;
   ranSingleAccountApiRetry?: boolean;
   writeLog: (message: string, level?: "info" | "warn" | "error") => void;
   recordFailureAttempt?: (statusCode: number) => void;
@@ -908,9 +914,18 @@ async function handleUpstreamAccountAction(
     recordFailureAttempt?.(429);
     if (provider.id === ANTIGRAVITY_AGY_PROVIDER_ID && action.transientRateLimit) {
       logRequestEnd(429, `transient=true endpoint=${action.endpoint}`);
-      const next = options.canRetry ? `retrying the same account in ${action.cooldownMs / 1000}s` : "returning provider error";
+      const budgetFits =
+        options.transientElapsedMs === undefined ||
+        options.transientElapsedMs + action.cooldownMs <= MAX_AGY_TRANSIENT_429_BUDGET_MS;
+      const canRetryTransient =
+        options.canRetry &&
+        (options.canRetryTransientRateLimit ?? true) &&
+        budgetFits;
+      const next = canRetryTransient
+        ? `retrying the same account in ${action.cooldownMs / 1000}s`
+        : "returning provider error";
       writeLog(`[${label}] AGY 429 without a reset time; ${next}. Error text: ${action.errorText.slice(0, 300)}`, "warn");
-      if (!options.canRetry) {
+      if (!canRetryTransient) {
         return buildFailureDecision(options, 429, action.errorText, {
           retryAfterMs: action.cooldownMs,
           retrySameAccountOnly: true,
@@ -1251,6 +1266,8 @@ async function processDeferredUpstreamError(params: {
   logRequestEnd: (status: string | number, extra?: string) => void;
   rotateAndRelease: () => Promise<AccountRuntime | null>;
   canRetry: boolean;
+  canRetryTransientRateLimit?: boolean;
+  transientElapsedMs?: number;
   ranSingleAccountApiRetry: boolean;
   writeLog: (message: string, level?: "info" | "warn" | "error") => void;
   recordFailureAttempt?: (statusCode: number) => void;
@@ -1288,6 +1305,8 @@ async function processDeferredUpstreamError(params: {
     logRequestEnd: params.logRequestEnd,
     rotateAndRelease: params.rotateAndRelease,
     canRetry: params.canRetry,
+    canRetryTransientRateLimit: params.canRetryTransientRateLimit,
+    transientElapsedMs: params.transientElapsedMs,
     ranSingleAccountApiRetry: params.ranSingleAccountApiRetry,
     writeLog: params.writeLog,
     recordFailureAttempt: params.recordFailureAttempt,
@@ -1890,9 +1909,11 @@ export async function withRotation<T>(
 
   const maxRetries = getStreamRecoveryMaxRetries(rotator);
   const maxAttempts = maxRetries + 1;
+  const rotationStartedMs = Date.now();
   const apiRetriedAccounts = new Set<string>();
   let forceSingleAccountApiRetry = false;
   let extraSingleAccountRetries = 0;
+  let transientRateLimitRetries = 0;
   let retryAccountId: string | undefined;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -1986,6 +2007,7 @@ export async function withRotation<T>(
 
     const waitForRetry = (decision: Extract<UpstreamActionDecision, { kind: "retry" }>) => {
       if (decision.retryAccountId) {
+        transientRateLimitRetries += 1;
         retryAccountId = decision.retryAccountId;
         releaseCurrentAccount();
       }
@@ -2180,6 +2202,8 @@ export async function withRotation<T>(
           logRequestEnd,
           rotateAndRelease,
           canRetry: attempt < maxRetries,
+          canRetryTransientRateLimit: transientRateLimitRetries < MAX_AGY_TRANSIENT_429_RETRIES,
+          transientElapsedMs: Date.now() - rotationStartedMs,
           ranSingleAccountApiRetry: ranApiRetryThisAttempt,
           writeLog: (message, level = "info") => log(message, rotator, level),
           conversationFingerprint: fingerprint,
@@ -2320,6 +2344,8 @@ export async function withRotation<T>(
           logRequestEnd,
           rotateAndRelease,
           canRetry: attempt < maxRetries,
+          canRetryTransientRateLimit: transientRateLimitRetries < MAX_AGY_TRANSIENT_429_RETRIES,
+          transientElapsedMs: Date.now() - rotationStartedMs,
           ranSingleAccountApiRetry: ranApiRetryThisAttempt,
           writeLog: (message, level = "info") => log(message, rotator, level),
           conversationFingerprint: fingerprint,
@@ -2718,9 +2744,11 @@ async function handleProxyRequest(
     : undefined;
   const maxRetries = getStreamRecoveryMaxRetries(rotator);
   const maxAttempts = maxRetries + 1;
+  const rotationStartedMs = Date.now();
   const apiRetriedAccounts = new Set<string>();
   let forceSingleAccountApiRetry = false;
   let extraSingleAccountRetries = 0;
+  let transientRateLimitRetries = 0;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (requestIsOff()) {
       sendModelOff();
@@ -2930,11 +2958,17 @@ async function handleProxyRequest(
           logRequestEnd,
           rotateAndRelease,
           canRetry: attempt < maxRetries,
+          canRetryTransientRateLimit: transientRateLimitRetries < MAX_AGY_TRANSIENT_429_RETRIES,
+          transientElapsedMs: Date.now() - rotationStartedMs,
           ranSingleAccountApiRetry: ranApiRetryThisAttempt,
           writeLog: proxyLog,
           recordFailureAttempt: recordOutcome,
         });
         if (decision.kind === "retry") {
+          if (decision.retryAccountId) {
+            transientRateLimitRetries += 1;
+            releaseCurrentAccount();
+          }
           if (decision.backoffMs && decision.backoffMs > 0) {
             const ok = await sleepWithAbort(decision.backoffMs, clientController.signal);
             if (!ok) return;
@@ -3125,6 +3159,8 @@ async function handleProxyRequest(
           logRequestEnd,
           rotateAndRelease,
           canRetry: !res.headersSent && !res.destroyed && attempt < maxRetries,
+          canRetryTransientRateLimit: transientRateLimitRetries < MAX_AGY_TRANSIENT_429_RETRIES,
+          transientElapsedMs: Date.now() - rotationStartedMs,
           ranSingleAccountApiRetry: ranApiRetryThisAttempt,
           writeLog: proxyLog,
           recordFailureAttempt: recordOutcome,
@@ -3132,6 +3168,10 @@ async function handleProxyRequest(
         if (decision) {
           if (!res.headersSent && !res.destroyed) {
             if (decision.kind === "retry") {
+              if (decision.retryAccountId) {
+                transientRateLimitRetries += 1;
+                releaseCurrentAccount();
+              }
               if (decision.backoffMs && decision.backoffMs > 0) {
                 const ok = await sleepWithAbort(decision.backoffMs, clientController.signal);
                 if (!ok) return;

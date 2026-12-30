@@ -817,6 +817,63 @@ describe("effort-based routing endpoint e2e", () => {
 			}
 		});
 	}
+
+	it("caps persistent untimed AGY 429 retries at 1 instead of looping 60s until upstream 504", async (t) => {
+		const model = "gemini-helium-xhigh";
+		const account = createAccount();
+		account.config.provider = ANTIGRAVITY_AGY_PROVIDER_ID;
+		account.config.credentials = [{ provider: ANTIGRAVITY_AGY_PROVIDER_ID, refreshToken: "test" }];
+		const rotator = createE2eRotator(account, { requestLogs: [], latencies: [], tokenUsage: [] });
+		Object.assign(rotator, {
+			getConfig: () => ({
+				accounts: [account.config],
+				providerOrder: [ANTIGRAVITY_AGY_PROVIDER_ID],
+				streamRecoveryMaxRetries: 3,
+			}),
+			getAgyModels: () => [model],
+			hasActiveProvider: (id: string) => id === ANTIGRAVITY_AGY_PROVIDER_ID,
+			resolveRequestPoolKey: () => AGY_QUOTA_POOL_GEMINI,
+			getConversationLink: () => null,
+		});
+		t.mock.method(antigravityAgyAdapter, "ensureValidToken", async () => {});
+		let calls = 0;
+		t.mock.method(antigravityAgyAdapter, "forwardRequest", async () => {
+			calls += 1;
+			return {
+				endpoint: "mock",
+				response: Response.json(
+					{ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Resource has been exhausted (e.g. check quota)." } },
+					{ status: 429 },
+				),
+			};
+		});
+		const schedule = globalThis.setTimeout;
+		const recordedDelays: number[] = [];
+		t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number, ...args: unknown[]) => {
+			if (ms === 60_000) {
+				recordedDelays.push(ms);
+				return schedule(fn, 1, ...args);
+			}
+			return schedule(fn, ms, ...args);
+		});
+		const proxy = startProxy(rotator, 0, "127.0.0.1");
+		await once(proxy, "listening");
+		try {
+			const res = await fetch(`http://127.0.0.1:${(proxy.address() as AddressInfo).port}/v1/chat/completions`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: "ping" }] }),
+				signal: AbortSignal.timeout(5000),
+			});
+			assert.equal(res.status, 429);
+			assert.equal(res.headers.get("retry-after"), "60");
+			assert.equal(calls, 2);
+			assert.deepEqual(recordedDelays, [60_000]);
+		} finally {
+			proxy.closeAllConnections?.();
+			await closeServer(proxy);
+		}
+	});
 	it("warns for live Ollama collisions without changing provider precedence", () => {
 		const collisions = [
 			{
